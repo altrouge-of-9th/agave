@@ -181,6 +181,13 @@ static RESERVED_ACCOUNTS: std::sync::LazyLock<Vec<ReservedAccount>> =
             // other
             ReservedAccount::new_active(native_loader::id()),
             ReservedAccount::new_active(sysvar::id()),
+            // sol-drivechain: the runtime builds this account for each tx, so
+            // no tx may write it.
+            ReservedAccount::new_active(sol_drivechain_bmm::BMM_ANSWER_ID),
+            ReservedAccount::new_active(sol_drivechain_bmm::BMM_BLOCKS_ID),
+            ReservedAccount::new_active(sol_drivechain_bmm::BMM_PAID_ID),
+            ReservedAccount::new_active(sol_drivechain_bmm::BMM_PARAMS_ID),
+            ReservedAccount::new_active(sol_drivechain_bmm::DEPOSIT_ANSWER_ID),
         ]
     });
 

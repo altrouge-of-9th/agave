@@ -211,6 +211,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "sol-drivechain: alpenglow is never active"]
     fn validate_build_skip_cert() {
         let slot = 123;
         let max_validators = 5;
@@ -232,6 +233,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "sol-drivechain: alpenglow is never active"]
     fn validate_build_notar_cert() {
         let slot = 123;
         let max_validators = 5;

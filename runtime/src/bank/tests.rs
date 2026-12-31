@@ -4896,11 +4896,37 @@ fn test_incinerator() {
         .unwrap();
     assert_eq!(bank.get_balance(&incinerator::id()), burn_amount);
     bank.freeze();
-    assert_eq!(bank.get_balance(&incinerator::id()), 0);
+    // sol-drivechain: the incinerator keeps its lamports, and the supply stays.
+    assert_eq!(bank.get_balance(&incinerator::id()), burn_amount);
+    assert_eq!(bank.capitalization(), pre_capitalization);
+}
 
-    // Ensure that no rent was collected, and the entire burn amount was removed from bank
-    // capitalization
-    assert_eq!(bank.capitalization(), pre_capitalization - burn_amount);
+#[test]
+fn test_no_feature_account_activates_a_never_active_feature() {
+    let (mut genesis_config, _mint_keypair) =
+        create_genesis_config_no_tx_fee_no_rent(1_000_000_000_000);
+    for feature_id in never_active_features() {
+        activate_feature(&mut genesis_config, feature_id);
+    }
+    let pending = feature::create_account(&Feature { activated_at: None }, 42);
+    genesis_config
+        .accounts
+        .insert(feature_set::pico_inflation::id(), pending.into());
+    let (bank0, bank_forks) = Bank::new_with_bank_forks_for_tests(&genesis_config);
+    for feature_id in never_active_features() {
+        assert!(!bank0.feature_set.is_active(&feature_id));
+    }
+    let epoch_slot = genesis_config.epoch_schedule.get_first_slot_in_epoch(1);
+    let bank = Bank::new_from_parent_with_bank_forks(
+        bank_forks.as_ref(),
+        bank0,
+        SlotLeader::default(),
+        epoch_slot,
+    );
+    for feature_id in never_active_features() {
+        assert!(!bank.feature_set.is_active(&feature_id));
+    }
+    assert_eq!(*bank.inflation.read().unwrap(), genesis_config.inflation);
 }
 
 #[test]

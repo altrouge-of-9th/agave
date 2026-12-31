@@ -112,7 +112,9 @@ impl Bank {
         // needing fee-rate-governor
         static_assertions::const_assert!(solana_fee_calculator::DEFAULT_BURN_PERCENT <= 100);
 
-        solana_fee_calculator::DEFAULT_BURN_PERCENT as u64
+        // sol-drivechain: a burnt fee destroys pegged Bitcoin, and only the
+        // peg may change the money supply. Upstream hard-codes 50 percent.
+        0
     }
 
     /// Attempts to deposit the given `deposit` amount into the fee collector account.
@@ -123,33 +125,10 @@ impl Bank {
             return 0;
         }
 
-        // Per SIMD-0232: the commission collector address should be fetched
-        // from the state of the vote account at the beginning of the previous
-        // epoch. This is the vote account state used to build the leader
-        // schedule for the current epoch, which *DOES NOT* correspond to
-        // `Bank::current_epoch_stakes()`.
-        let feature_snapshot = self.feature_set.snapshot();
-        let collector_id = if feature_snapshot.custom_commission_collector {
-            let vote_account = self
-                .epoch_stakes
-                .get(&self.epoch)
-                .and_then(|stakes| {
-                    stakes
-                        .stakes()
-                        .vote_accounts()
-                        .get(&self.leader.vote_address)
-                })
-                .expect("The vote account for the leader must exist");
-            // Protection in case the leader is on a vote state without a
-            // collector id, which can happen if a dormant pre-v4 vote state
-            // accrues stake.
-            vote_account
-                .vote_state_view()
-                .block_revenue_collector()
-                .unwrap_or(&self.leader.id)
-        } else {
-            &self.leader.id
-        };
+        // sol-drivechain: every fee goes to the bridge treasury. A validator
+        // gets fees only when it wins a BMM bid on eCash and settles it.
+        let treasury = sol_drivechain_bmm::treasury();
+        let collector_id = &treasury;
 
         match self.deposit_fees(collector_id, deposit) {
             Ok(post_balance) => {

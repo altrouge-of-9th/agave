@@ -478,12 +478,17 @@ impl Consumer {
     ) -> Result<(), TransactionError> {
         let fee_payer = transaction.fee_payer();
         let transaction_configuration = transaction.transaction_configuration(&bank.feature_set)?;
-        let fee = solana_fee::calculate_fee(
-            transaction,
-            bank.fee_structure().lamports_per_signature,
-            transaction_configuration.priority_fee_lamports,
-            FeeFeatures::from(bank.feature_set.as_ref()),
-        );
+        // sol-drivechain: the same waiver as the bank gives a staked vote.
+        let fee = if bank.is_staked_vote(transaction) {
+            transaction_configuration.priority_fee_lamports
+        } else {
+            solana_fee::calculate_fee(
+                transaction,
+                bank.fee_structure().lamports_per_signature,
+                transaction_configuration.priority_fee_lamports,
+                FeeFeatures::from(bank.feature_set.as_ref()),
+            )
+        };
         let (mut fee_payer_account, _slot) = bank
             .rc
             .accounts
@@ -551,6 +556,78 @@ mod tests {
         },
         test_case::test_case,
     };
+
+    #[test]
+    fn test_staked_vote_passes_the_fee_check_with_no_spare_lamports() {
+        use {
+            solana_runtime::genesis_utils::{
+                ValidatorVoteKeypairs, create_genesis_config_with_vote_accounts,
+            },
+            solana_vote_program::{
+                vote_instruction,
+                vote_state::{TowerSync, Vote},
+            },
+        };
+        let staked = ValidatorVoteKeypairs::new_rand();
+        let unstaked = ValidatorVoteKeypairs::new_rand();
+        let mut genesis = create_genesis_config_with_vote_accounts(
+            1_000_000_000_000,
+            &[&staked, &unstaked],
+            vec![1_000_000_000, 0],
+        );
+        genesis.genesis_config.fee_rate_governor =
+            solana_fee_calculator::FeeRateGovernor::new(5_000, 0);
+        let bank = Bank::new_for_tests(&genesis.genesis_config);
+        let voter_of = |keys: &ValidatorVoteKeypairs| {
+            let voter = bank
+                .get_current_epoch_vote_accounts()
+                .get(&keys.vote_keypair.pubkey())
+                .and_then(|(_, account)| {
+                    account
+                        .vote_state_view()
+                        .get_authorized_voter(bank.epoch())
+                        .copied()
+                });
+            match voter {
+                Some(voter) if voter == keys.node_keypair.pubkey() => {
+                    keys.node_keypair.insecure_clone()
+                }
+                _ => keys.vote_keypair.insecure_clone(),
+            }
+        };
+        let fee_check = |keys: &ValidatorVoteKeypairs, legacy: bool| {
+            let voter = voter_of(keys);
+            let minimum = bank.get_minimum_balance_for_rent_exemption(0);
+            bank.store_account(
+                &voter.pubkey(),
+                &AccountSharedData::new(minimum, 0, &system_program::id()),
+            );
+            let instruction = if legacy {
+                vote_instruction::vote(
+                    &keys.vote_keypair.pubkey(),
+                    &voter.pubkey(),
+                    Vote::new(vec![0], Hash::default()),
+                )
+            } else {
+                vote_instruction::tower_sync(
+                    &keys.vote_keypair.pubkey(),
+                    &voter.pubkey(),
+                    TowerSync::new_from_slot(0, Hash::default()),
+                )
+            };
+            let tx =
+                RuntimeTransaction::from_transaction_for_tests(Transaction::new_signed_with_payer(
+                    &[instruction],
+                    Some(&voter.pubkey()),
+                    &[&voter],
+                    bank.last_blockhash(),
+                ));
+            Consumer::check_fee_payer_unlocked(&bank, &tx, &mut TransactionErrorMetrics::default())
+        };
+        assert_eq!(fee_check(&staked, false), Ok(()));
+        assert!(fee_check(&staked, true).is_err());
+        assert!(fee_check(&unstaked, false).is_err());
+    }
 
     struct TestFrame {
         mint_keypair: Keypair,

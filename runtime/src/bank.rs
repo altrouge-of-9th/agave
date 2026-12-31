@@ -233,6 +233,7 @@ use {
 mod accounts_lt_hash;
 mod address_lookup_table;
 pub mod bank_hash_details;
+mod bmm;
 pub mod builtins;
 mod check_transactions;
 pub mod entry_bytes_budget;
@@ -1163,6 +1164,20 @@ fn create_stake_history_account(
     account
 }
 
+/// sol-drivechain: features that mint or burn lamports, or that put another
+/// consensus in place of BMM. No feature account can turn them on.
+pub fn never_active_features() -> [Pubkey; 7] {
+    [
+        feature_set::validator_admission_ticket::id(),
+        feature_set::pico_inflation::id(),
+        feature_set::full_inflation::devnet_and_testnet::id(),
+        feature_set::full_inflation::mainnet::certusone::enable::id(),
+        feature_set::full_inflation::mainnet::certusone::vote::id(),
+        feature_set::alpenglow::id(),
+        feature_set::alpenglow_fast_leader_handover::id(),
+    ]
+}
+
 impl Bank {
     fn default_with_accounts(accounts: Accounts) -> Self {
         let partitioned_rewards_stake_account_stores_per_block = accounts
@@ -1974,6 +1989,7 @@ impl Bank {
         // Update sysvars before processing transactions
         let (_, update_sysvars_time_us) = measure_us!({
             self.update_slot_hashes();
+            self.update_bmm_blocks();
             self.update_stake_history(Some(parent_epoch));
 
             if self.is_alpenglow() {
@@ -3051,6 +3067,7 @@ impl Bank {
             self.finish_accounts_lt_hash_updates();
             *hash = self.hash_internal_state();
             self.rc.accounts.accounts_db.mark_slot_frozen(self.slot());
+            self.keep_bmm_answers();
         }
     }
 
@@ -3325,6 +3342,10 @@ impl Bank {
         let transaction_configuration =
             TransactionConfiguration::try_from_sanitized_message(message, &self.feature_set)
                 .ok()?;
+        // sol-drivechain: the same waiver as the execution gives a staked vote.
+        if self.is_staked_simple_vote_message(message) {
+            return Some(transaction_configuration.priority_fee_lamports);
+        }
         Some(solana_fee::calculate_fee(
             message,
             self.fee_structure().lamports_per_signature,
@@ -3999,6 +4020,15 @@ impl Bank {
         ));
         timings.saturating_add_in_place(ExecuteTimingType::CheckUs, check_us);
 
+        // sol-drivechain: `strict_nonce_size_check` is "a leader-side
+        // filtering policy", and a simulation sets `account_overrides`.
+        let bmm_check = bmm::BmmCheck::of(
+            processing_config.account_overrides.is_some(),
+            processing_config.strict_nonce_size_check,
+        );
+        let check_results = self.check_bmm_settles(sanitized_txs, check_results, bmm_check);
+        let (check_results, free_votes) = self.waive_staked_vote_fees(sanitized_txs, check_results);
+
         let (blockhash, blockhash_lamports_per_signature) =
             self.last_blockhash_and_lamports_per_signature();
         let effective_epoch_of_deployments =
@@ -4021,7 +4051,7 @@ impl Bank {
             rent: self.rent_collector.rent.clone(),
         };
 
-        let sanitized_output = self
+        let mut sanitized_output = self
             .transaction_processor
             .load_and_execute_sanitized_transactions(
                 self,
@@ -4030,6 +4060,7 @@ impl Bank {
                 &processing_environment,
                 &processing_config,
             );
+        bmm::drop_failed_free_votes(&mut sanitized_output.processing_results, &free_votes);
 
         // Accumulate the errors returned by the batch processor.
         error_counters.accumulate(&sanitized_output.error_metrics);
@@ -4473,14 +4504,9 @@ impl Bank {
             .collect()
     }
 
-    fn run_incinerator(&self) {
-        if let Some((account, _)) =
-            self.get_account_modified_since_parent_with_fixed_root(&incinerator::id())
-        {
-            self.capitalization.fetch_sub(account.lamports(), Relaxed);
-            self.store_account(&incinerator::id(), &AccountSharedData::default());
-        }
-    }
+    // sol-drivechain: only the peg may change the money supply, so the
+    // incinerator keeps its lamports.
+    fn run_incinerator(&self) {}
 
     /// Returns the accounts, sorted by pubkey, that were part of accounts lt hash calculation
     /// This is used when writing a bank hash details file.
@@ -5143,6 +5169,7 @@ impl Bank {
     }
 
     // if you want get_account_modified_since_parent without fixed_root, please define so...
+    #[cfg(test)]
     fn get_account_modified_since_parent_with_fixed_root(
         &self,
         pubkey: &Pubkey,
@@ -6296,7 +6323,16 @@ impl Bank {
         let mut pending = AHashSet::new();
         let slot = self.slot();
 
+        for feature_id in never_active_features() {
+            if active.remove(&feature_id).is_some() {
+                inactive.insert(feature_id);
+            }
+        }
         for feature_id in self.feature_set.inactive() {
+            if never_active_features().contains(feature_id) {
+                inactive.insert(*feature_id);
+                continue;
+            }
             let mut activated = None;
             if let Some(account) = self.get_account_with_fixed_root(feature_id)
                 && let Some(feature) = feature::state::from_account(&account)

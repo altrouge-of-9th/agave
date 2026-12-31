@@ -51,6 +51,13 @@ impl TowerCommitmentAggregationData {
     }
 }
 
+/// sol-drivechain: `finalized` is the newest root that BMM checkpoints moved.
+/// A stake root of a fallback is not final, because later pairs can select
+/// another branch.
+fn bmm_final_root(local_root: Slot) -> Slot {
+    sol_drivechain_bmm::fork_choice::final_root().min(local_root)
+}
+
 fn get_highest_super_majority_root(mut rooted_stake: Vec<(Slot, u64)>, total_stake: u64) -> Slot {
     rooted_stake.sort_by(|a, b| a.0.cmp(&b.0).reverse());
     let mut stake_sum = 0;
@@ -215,8 +222,11 @@ impl AggregateCommitmentService {
             &aggregation_data.node_vote_state,
         );
 
-        let highest_super_majority_root =
-            get_highest_super_majority_root(rooted_stake, aggregation_data.total_stake);
+        let highest_super_majority_root = if sol_drivechain_bmm::fork_choice::enabled() {
+            bmm_final_root(aggregation_data.root)
+        } else {
+            get_highest_super_majority_root(rooted_stake, aggregation_data.total_stake)
+        };
 
         let mut new_block_commitment = BlockCommitmentCache::new(
             block_commitment,
@@ -342,6 +352,14 @@ mod tests {
             VoteStateVersions, handler::VoteStateHandler, process_slot_vote_unchecked,
         },
     };
+
+    #[test]
+    fn test_bmm_final_root_stays_at_the_bmm_root() {
+        sol_drivechain_bmm::fork_choice::set_final_root(40);
+        assert_eq!(bmm_final_root(50), 40);
+        assert_eq!(bmm_final_root(30), 30);
+        sol_drivechain_bmm::fork_choice::set_final_root(0);
+    }
 
     #[test]
     fn test_get_highest_super_majority_root() {

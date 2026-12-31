@@ -500,6 +500,17 @@ pub fn add_args<'a>(app: App<'a, 'a>, default_args: &'a DefaultArgs) -> App<'a, 
             .help("Skip the check for PoH speed."),
     )
     .arg(
+        Arg::with_name("bmm_enforcer_url")
+            .long("bmm-enforcer-url")
+            .value_name("URL")
+            .takes_value(true)
+            .help(
+                "The gRPC URL of the local eCash enforcer. The validator reads BMM commitments \
+                 from it, and it cannot check a block with a BMM settle without it. The BMM \
+                 values come from the genesis.",
+            ),
+    )
+    .arg(
         Arg::with_name("no_os_network_limits_test")
             .hidden(hidden_unless_forced())
             .long("no-os-network-limits-test")

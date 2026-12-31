@@ -107,7 +107,7 @@ pub fn execute(
         unsafe { env::set_var("RUST_BACKTRACE", "1") }
     }
 
-    let run_args = RunArgs::from_clap_arg_match(matches)?;
+    let mut run_args = RunArgs::from_clap_arg_match(matches)?;
 
     let cli::thread_args::NumThreadConfig {
         accounts_db_background_threads,
@@ -270,6 +270,14 @@ pub fn execute(
     let mut node = Node::new_with_external_ip(&identity_keypair.pubkey(), node_config);
 
     let exit = Arc::new(AtomicBool::new(false));
+
+    // sol-drivechain: a validator reads eCash from its own enforcer.
+    let bmm_enforcer_url = matches.value_of("bmm_enforcer_url").map(str::to_owned);
+    if bmm_enforcer_url.is_some() {
+        sol_drivechain_bmm::fork_choice::enable();
+    } else {
+        warn!("no --bmm-enforcer-url: this validator cannot check a block with a BMM settle");
+    }
 
     #[cfg(not(target_os = "linux"))]
     let _ = config;
@@ -922,6 +930,18 @@ pub fn execute(
     let mut ledger_lock = ledger_lockfile(&ledger_path);
     let _ledger_write_guard = lock_ledger(&ledger_path, &mut ledger_lock);
 
+    if sol_drivechain_bmm::fork_choice::enabled() {
+        if prepare_bmm_restart(&ledger_path, &mut validator_config)? {
+            run_args.rpc_bootstrap_config.no_snapshot_fetch = true;
+        }
+        sol_drivechain_bmm::pairs::pairs()
+            .open(&ledger_path)
+            .map_err(|error| format!("cannot read the BMM pairs: {error}"))?;
+        sol_drivechain_bmm::answers::answers()
+            .open(&ledger_path)
+            .map_err(|error| format!("cannot read the BMM answers: {error}"))?;
+    }
+
     let start_progress = Arc::new(RwLock::new(ValidatorStartProgress::default()));
     let admin_service_post_init = Arc::new(RwLock::new(None));
     let (rpc_to_plugin_manager_sender, rpc_to_plugin_manager_receiver) =
@@ -1045,6 +1065,17 @@ pub fn execute(
         return Ok(());
     }
 
+    if let Some(enforcer_url) = bmm_enforcer_url {
+        let params = bmm_params(&ledger_path)?;
+        info!("BMM values from the genesis: {params:?}");
+        sol_drivechain_bmm::fork_choice::set_params(sol_drivechain_bmm::fork_choice::Params {
+            root_depth: params.root_depth,
+            fallback_blocks: params.fallback_blocks,
+        });
+        sol_drivechain_bmm::start_poller(enforcer_url, params.sidechain_slot, exit.clone())
+            .map_err(|error| format!("cannot start the BMM poller: {error}"))?;
+    }
+
     // Bootstrap code above pushes a contact-info with more recent timestamp to
     // gossip. If the node is staked the contact-info lingers in gossip causing
     // false duplicate nodes error.
@@ -1106,6 +1137,7 @@ pub fn execute(
         },
     };
 
+    let pair_push_exit = exit.clone();
     let validator = Validator::new_with_exit(
         node,
         identity_keypair,
@@ -1131,6 +1163,28 @@ pub fn execute(
     )
     .map_err(|err| format!("{err:?}"))?;
 
+    if sol_drivechain_bmm::fork_choice::enabled() {
+        let cluster_info = validator.cluster_info.clone();
+        let bank_forks = validator.bank_forks.clone();
+        sol_drivechain_bmm::start_pair_push(
+            move || {
+                let staked = bank_forks
+                    .read()
+                    .unwrap()
+                    .root_bank()
+                    .current_epoch_staked_nodes();
+                cluster_info
+                    .rpc_peers()
+                    .iter()
+                    .filter(|peer| staked.get(peer.pubkey()).is_some_and(|stake| *stake > 0))
+                    .filter_map(|peer| Some((*peer.pubkey(), peer.rpc()?)))
+                    .collect()
+            },
+            pair_push_exit,
+        )
+        .map_err(|error| format!("cannot start the BMM pair push: {error}"))?;
+    }
+
     if let Some(filename) = init_complete_file {
         File::create(filename).map_err(|err| format!("unable to create {filename}: {err}"))?;
     }
@@ -1140,6 +1194,70 @@ pub fn execute(
     info!("Validator exiting...");
 
     Ok(())
+}
+
+/// sol-drivechain: the BMM values that the genesis holds.
+fn bmm_params(ledger_path: &Path) -> Result<sol_drivechain_bmm::ChainParams, String> {
+    let genesis =
+        solana_genesis_utils::open_genesis_config(ledger_path, MAX_GENESIS_ARCHIVE_UNPACKED_SIZE)
+            .map_err(|error| format!("cannot read the genesis for the BMM values: {error}"))?;
+    genesis
+        .accounts
+        .get(&sol_drivechain_bmm::BMM_PARAMS_ID)
+        .and_then(|account| sol_drivechain_bmm::ChainParams::read(&account.data))
+        .ok_or_else(|| "the genesis holds no BMM values".to_owned())
+}
+
+/// sol-drivechain: when BMM asked for a restart, puts every snapshot archive
+/// above the anchor slot aside and removes the roots above it. Then the start
+/// loads an older snapshot and replays the forks above it. Returns true when it
+/// prepared a restart.
+fn prepare_bmm_restart(
+    ledger_path: &Path,
+    validator_config: &mut ValidatorConfig,
+) -> Result<bool, String> {
+    use sol_drivechain_bmm::fork_choice::{SET_ASIDE_DIR, Saved, set_aside_archives_above};
+
+    let mut saved = Saved::load(ledger_path)
+        .map_err(|error| format!("cannot read the BMM fork choice state: {error}"))?;
+    let Some(slot) = saved.restart_to else {
+        return Ok(false);
+    };
+    let snapshot_config = &validator_config.snapshot_config;
+    let mut archive_dirs = vec![snapshot_config.full_snapshot_archives_dir.as_path()];
+    if snapshot_config.incremental_snapshot_archives_dir
+        != snapshot_config.full_snapshot_archives_dir
+    {
+        archive_dirs.push(snapshot_config.incremental_snapshot_archives_dir.as_path());
+    }
+    let seconds = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_err(|error| format!("the clock is before 1970: {error}"))?
+        .as_secs();
+    let aside = ledger_path.join(SET_ASIDE_DIR).join(seconds.to_string());
+    let moved = set_aside_archives_above(&archive_dirs, slot, &aside).map_err(|error| {
+        format!("cannot put the snapshot archives above slot {slot} aside: {error}")
+    })?;
+    let blockstore = solana_ledger::blockstore::Blockstore::open(ledger_path)
+        .map_err(|error| format!("cannot open the blockstore for a BMM restart: {error:?}"))?;
+    let removed = blockstore
+        .remove_roots_above(slot)
+        .map_err(|error| format!("cannot remove the roots above slot {slot}: {error:?}"))?;
+    drop(blockstore);
+    validator_config.use_snapshot_archives_at_startup = UseSnapshotArchivesAtStartup::Always;
+    saved.restart_to = None;
+    saved.drop_anchors_above(slot);
+    saved
+        .store(ledger_path)
+        .map_err(|error| format!("cannot write the BMM fork choice state: {error}"))?;
+    warn!(
+        "BMM restart: the start loads a snapshot at or below slot {slot}. {} archives went to {}, \
+         and {} roots above slot {slot} are gone.",
+        moved.len(),
+        aside.display(),
+        removed.len()
+    );
+    Ok(true)
 }
 
 // This function is duplicated in ledger-tool/src/main.rs...
