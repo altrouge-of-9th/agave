@@ -1,0 +1,30 @@
+[package]
+name = "sol-drivechain-bmm"
+description = "The eCash view that lets the SOL drivechain settle BMM wins"
+version = { workspace = true }
+authors = { workspace = true }
+repository = { workspace = true }
+homepage = { workspace = true }
+license = { workspace = true }
+edition = { workspace = true }
+publish = false
+
+[features]
+# The enforcer client. Only the validator binary starts the poller.
+poller = ["dep:hex", "dep:log", "dep:prost", "dep:serde_json", "dep:thiserror", "dep:tokio", "dep:tonic", "dep:tonic-prost"]
+
+[dependencies]
+bs58 = { workspace = true, features = ["alloc"] }
+hex = { workspace = true, optional = true }
+log = { workspace = true, optional = true }
+prost = { workspace = true, optional = true }
+serde_json = { workspace = true, optional = true }
+solana-pubkey = { workspace = true, features = ["curve25519"] }
+solana-sha256-hasher = { workspace = true }
+thiserror = { workspace = true, optional = true }
+tokio = { workspace = true, features = ["rt", "time"], optional = true }
+tonic = { workspace = true, features = ["transport"], optional = true }
+tonic-prost = { workspace = true, optional = true }
+
+[lints]
+workspace = true

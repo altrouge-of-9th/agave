@@ -84,7 +84,49 @@ impl<Tx: SVMStaticMessage> From<&Tx> for SignatureCounts {
 
 #[cfg(test)]
 mod tests {
-    use super::*;
+    use {
+        super::*,
+        solana_instruction::{AccountMeta, Instruction},
+        solana_message::{Message, SanitizedMessage},
+        solana_pubkey::Pubkey,
+        std::collections::HashSet,
+    };
+
+    fn message(instructions: &[Instruction], extra_signers: u8) -> SanitizedMessage {
+        let payer = Pubkey::new_from_array([1; 32]);
+        let mut instructions = instructions.to_vec();
+        if let Some(first) = instructions.first_mut() {
+            for signer in 0..extra_signers {
+                let key = Pubkey::new_from_array([signer.saturating_add(2); 32]);
+                first.accounts.push(AccountMeta::new_readonly(key, true));
+            }
+        }
+        SanitizedMessage::try_from_legacy_message(
+            Message::new(&instructions, Some(&payer)),
+            &HashSet::new(),
+        )
+        .unwrap()
+    }
+
+    fn call(program_id: Pubkey) -> Instruction {
+        Instruction::new_with_bytes(program_id, &[1], vec![])
+    }
+
+    fn signature_fee(message: &SanitizedMessage) -> u64 {
+        calculate_fee_details(message, 5_000, 0, FeeFeatures {}).transaction_fee()
+    }
+
+    #[test]
+    fn a_simple_vote_pays_the_signature_fee() {
+        let vote = message(&[call(solana_sdk_ids::vote::ID)], 1);
+        assert_eq!(signature_fee(&vote), 10_000);
+    }
+
+    #[test]
+    fn a_transfer_pays_the_signature_fee() {
+        let transfer = message(&[call(solana_sdk_ids::system_program::ID)], 0);
+        assert_eq!(signature_fee(&transfer), 5_000);
+    }
 
     #[test]
     fn test_calculate_signature_fee() {

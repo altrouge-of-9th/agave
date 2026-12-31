@@ -251,15 +251,24 @@ pub fn execute_batch<'a>(
         }
     };
 
-    let (commit_results, balance_collector) = batch
-        .bank()
-        .load_execute_and_commit_transactions_with_pre_commit_callback(
-            batch,
-            ExecutionRecordingConfig::new_single_setting(transaction_status_sender.is_some()),
-            timings,
-            log_messages_bytes_limit,
-            pre_commit_callback,
-        )?;
+    let execute = || {
+        batch
+            .bank()
+            .load_execute_and_commit_transactions_with_pre_commit_callback(
+                batch,
+                ExecutionRecordingConfig::new_single_setting(transaction_status_sender.is_some()),
+                timings,
+                log_messages_bytes_limit,
+                pre_commit_callback,
+            )
+    };
+    // sol-drivechain: the unified scheduler makes a block here, so the BMM
+    // check asks as a leader.
+    let (commit_results, balance_collector) = if block_verification {
+        execute()
+    } else {
+        sol_drivechain_bmm::produce_block(execute)
+    }?;
 
     let mut check_block_costs_elapsed = Measure::start("check_block_costs");
     let tx_costs = if block_verification {
@@ -2455,7 +2464,10 @@ fn load_frozen_forks(
             // If we've reached the last known root in blockstore, start looking
             // for newer cluster confirmed roots
             let new_root_bank = {
-                if bank_forks.read().unwrap().root() >= max_root {
+                // sol-drivechain: BMM checkpoints move the root, not the stake.
+                if bank_forks.read().unwrap().root() >= max_root
+                    && !sol_drivechain_bmm::fork_choice::enabled()
+                {
                     supermajority_root_from_vote_accounts(
                         bank.total_epoch_stake(),
                         &bank.vote_accounts(),

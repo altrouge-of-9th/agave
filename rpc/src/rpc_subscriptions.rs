@@ -133,6 +133,12 @@ impl std::fmt::Debug for NotificationEntry {
 }
 
 #[allow(clippy::type_complexity)]
+/// sol-drivechain: false when a bank at `slot` lies below the root. Its
+/// account reads then show the state of a newer root, which a fallback made.
+fn bmm_state_usable(bmm: bool, slot: Slot, bank_forks: &RwLock<BankForks>) -> bool {
+    !bmm || slot >= bank_forks.read().unwrap().root()
+}
+
 fn check_commitment_and_notify<P, S, B, F, X, I>(
     params: &P,
     subscription: &SubscriptionInfo,
@@ -142,6 +148,7 @@ fn check_commitment_and_notify<P, S, B, F, X, I>(
     filter_results: F,
     notifier: &RpcNotifier,
     is_final: bool,
+    reads_accounts: bool,
 ) -> bool
 where
     S: Clone + Serialize,
@@ -152,8 +159,15 @@ where
 {
     let mut notified = false;
     let bank = bank_forks.read().unwrap().get(slot);
-    if let Some(bank) = bank {
+    let usable = || {
+        !reads_accounts
+            || bmm_state_usable(sol_drivechain_bmm::fork_choice::enabled(), slot, bank_forks)
+    };
+    if let Some(bank) = bank.filter(|_| usable()) {
         let results = bank_method(&bank, params);
+        if !usable() {
+            return false;
+        }
         let mut w_last_notified_slot = subscription.last_notified_slot.write().unwrap();
         let (filter_results, result_slot) =
             filter_results(results, params, *w_last_notified_slot, bank);
@@ -471,7 +485,9 @@ fn initial_last_notified_slot(
             };
 
             let bank = bank_forks.read().unwrap().get(slot)?;
-            Some(bank.get_account_modified_slot(&params.pubkey)?.1)
+            let modified = bank.get_account_modified_slot(&params.pubkey)?.1;
+            bmm_state_usable(sol_drivechain_bmm::fork_choice::enabled(), slot, bank_forks)
+                .then_some(modified)
         }
         _ => None,
     }
@@ -958,6 +974,7 @@ impl RpcSubscriptions {
                             filter_account_result,
                             notifier,
                             false,
+                            true,
                         );
 
                         if notified {
@@ -1062,6 +1079,7 @@ impl RpcSubscriptions {
                             filter_logs_results,
                             notifier,
                             false,
+                            false,
                         );
 
                         if notified {
@@ -1083,6 +1101,7 @@ impl RpcSubscriptions {
                             filter_program_results,
                             notifier,
                             false,
+                            true,
                         );
 
                         if notified {
@@ -1103,7 +1122,8 @@ impl RpcSubscriptions {
                             },
                             filter_signature_result,
                             notifier,
-                            true, // Unsubscribe.
+                            true, // Unsubscribe.,
+                            false,
                         );
 
                         if notified {
@@ -1239,6 +1259,21 @@ pub(crate) mod tests {
         solana_transaction_status::{TransactionDetails, UiTransactionEncoding},
         std::{collections::HashSet, sync::atomic::AtomicU64},
     };
+
+    #[test]
+    fn test_bmm_state_below_the_root_sends_nothing() {
+        let GenesisConfigInfo { genesis_config, .. } = create_genesis_config(100);
+        let bank = Bank::new_for_tests(&genesis_config);
+        let bank_forks = BankForks::new_rw_arc(bank);
+        let bank0 = bank_forks.read().unwrap().get(0).unwrap();
+        let bank1 = Bank::new_from_parent(bank0, SlotLeader::default(), 1);
+        bank_forks.write().unwrap().insert(bank1);
+        assert!(bmm_state_usable(true, 0, &bank_forks));
+        bank_forks.write().unwrap().set_root(1, None, Some(0));
+        assert!(!bmm_state_usable(true, 0, &bank_forks));
+        assert!(bmm_state_usable(true, 1, &bank_forks));
+        assert!(bmm_state_usable(false, 0, &bank_forks));
+    }
 
     struct AccountResult {
         lamports: u64,

@@ -841,15 +841,13 @@ impl Tower {
             }
         }
 
+        // sol-drivechain: BMM moves the bank forks root, so a fork can split
+        // below the tower root.
         if let Some(root_slot) = vote_state.root_slot
             && slot != root_slot
+            && !ancestors.contains(&root_slot)
         {
-            // This case should never happen because bank forks purges all
-            // non-descendants of the root every time root is set
-            assert!(
-                ancestors.contains(&root_slot),
-                "ancestors: {ancestors:?}, slot: {slot} root: {root_slot}"
-            );
+            return true;
         }
 
         false
@@ -1673,6 +1671,13 @@ impl Tower {
 
     fn initialize_lockouts<F: FnMut(&Lockout) -> bool>(&mut self, should_retain: F) {
         self.vote_state.votes.retain(should_retain);
+    }
+
+    /// sol-drivechain: moves the tower root up to a BMM root that is on the
+    /// path of the last vote, and drops the votes at or below it.
+    pub fn set_bmm_root(&mut self, root: Slot) {
+        self.initialize_root(root);
+        self.initialize_lockouts(|vote| vote.slot() > root);
     }
 
     // Updating root is needed to correctly restore from newly-saved tower for the next

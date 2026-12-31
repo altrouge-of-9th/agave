@@ -279,6 +279,7 @@ name = "agave-reserved-account-keys"
 version = "4.2.2"
 dependencies = [
  "agave-feature-set",
+ "sol-drivechain-bmm",
  "solana-frozen-abi",
  "solana-frozen-abi-macro",
  "solana-message",
@@ -413,6 +414,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sol-drivechain-bmm",
  "solana-account 4.3.1",
  "solana-account-decoder",
  "solana-accounts-db",
@@ -6979,6 +6981,23 @@ dependencies = [
 ]
 
 [[package]]
+name = "sol-drivechain-bmm"
+version = "4.2.2"
+dependencies = [
+ "bs58",
+ "hex",
+ "log",
+ "prost 0.14.4",
+ "serde_json",
+ "solana-pubkey 4.2.0",
+ "solana-sha256-hasher",
+ "thiserror 2.0.18",
+ "tokio",
+ "tonic",
+ "tonic-prost",
+]
+
+[[package]]
 name = "solana-account"
 version = "3.4.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -8074,6 +8093,7 @@ dependencies = [
  "shaq",
  "signal-hook",
  "slab",
+ "sol-drivechain-bmm",
  "solana-account 4.3.1",
  "solana-accounts-db",
  "solana-address-lookup-table-interface",
@@ -8515,6 +8535,10 @@ version = "4.2.2"
 dependencies = [
  "agave-feature-set",
  "solana-fee-structure",
+ "solana-instruction",
+ "solana-message",
+ "solana-pubkey 4.2.0",
+ "solana-sdk-ids",
  "solana-svm-transaction",
 ]
 
@@ -8607,6 +8631,7 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "sol-drivechain-bmm",
  "solana-account 4.3.1",
  "solana-bls-signatures",
  "solana-borsh",
@@ -9082,6 +9107,7 @@ dependencies = [
  "rocksdb",
  "scopeguard",
  "serde",
+ "sol-drivechain-bmm",
  "solana-account 4.3.1",
  "solana-account-decoder",
  "solana-accounts-db",
@@ -9999,6 +10025,7 @@ dependencies = [
  "serde_json",
  "serial_test",
  "soketto",
+ "sol-drivechain-bmm",
  "solana-account 4.3.1",
  "solana-account-decoder",
  "solana-accounts-db",
@@ -10266,6 +10293,7 @@ dependencies = [
  "crossbeam-channel",
  "crossbeam-utils",
  "dashmap",
+ "hex",
  "imbl",
  "itertools 0.14.0",
  "libc",
@@ -10287,6 +10315,7 @@ dependencies = [
  "serde_with",
  "shuttle",
  "smallvec",
+ "sol-drivechain-bmm",
  "solana-account 4.3.1",
  "solana-account-info",
  "solana-accounts-db",

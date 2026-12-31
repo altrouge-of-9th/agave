@@ -75,6 +75,7 @@ dashmap = { workspace = true, features = ["rayon", "raw-api", "serde"] }
 imbl = { workspace = true, features = ["rayon", "serde"] }
 itertools = { workspace = true }
 libc = { workspace = true }
+hex = { workspace = true }
 log = { workspace = true }
 mockall = { workspace = true }
 num-derive = { workspace = true }
@@ -90,6 +91,7 @@ serde_json = { workspace = true }
 serde_with = { workspace = true }
 shuttle = { workspace = true, optional = true }
 smallvec = { workspace = true, features = ["serde"] }
+sol-drivechain-bmm = { workspace = true }
 solana-account = { workspace = true }
 solana-account-info = { workspace = true }
 solana-accounts-db = { workspace = true }

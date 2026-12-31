@@ -720,10 +720,13 @@ impl BankForks {
         highest_super_majority_root: Option<Slot>,
     ) -> impl Iterator<Item = Slot> + '_ {
         let highest_super_majority_root = highest_super_majority_root.unwrap_or(root);
+        // sol-drivechain: no RPC read takes a bank below the root, so none stays.
+        let bmm = sol_drivechain_bmm::fork_choice::enabled();
         self.banks.keys().copied().filter(move |slot| {
             let keep = *slot == root
                 || self.descendants[&root].contains(slot)
-                || (*slot < root
+                || (!bmm
+                    && *slot < root
                     && *slot >= highest_super_majority_root
                     && self.descendants[slot].contains(&root));
             !keep

@@ -76,6 +76,10 @@ pub(crate) enum TransactionLoadResult {
 pub struct CheckedTransactionDetails {
     pub(crate) nonce_address: Option<Pubkey>,
     pub(crate) compute_budget_and_limits: SVMTransactionExecutionAndFeeBudgetLimits,
+    /// sol-drivechain: an account that the runtime builds for this tx, the
+    /// same way as the instructions sysvar. The loader puts it in place of
+    /// the stored account with the same key.
+    pub(crate) runtime_account: Option<(Pubkey, AccountSharedData)>,
 }
 
 #[cfg(feature = "dev-context-only-utils")]
@@ -88,6 +92,7 @@ impl Default for CheckedTransactionDetails {
                 loaded_accounts_data_size_limit: 32,
                 fee_details: FeeDetails::default(),
             },
+            runtime_account: None,
         }
     }
 }
@@ -100,7 +105,53 @@ impl CheckedTransactionDetails {
         Self {
             nonce_address,
             compute_budget_and_limits,
+            runtime_account: None,
         }
+    }
+
+    /// Adds an account that the runtime builds for this tx.
+    pub fn with_runtime_account(mut self, key: Pubkey, account: AccountSharedData) -> Self {
+        self.runtime_account = Some((key, account));
+        self
+    }
+
+    /// Drops the signature fee. The priority fee stays.
+    pub fn without_signature_fee(mut self) -> Self {
+        let prioritization_fee = self
+            .compute_budget_and_limits
+            .fee_details
+            .prioritization_fee();
+        self.compute_budget_and_limits.fee_details = FeeDetails::new(0, prioritization_fee);
+        self
+    }
+
+    /// The account that the runtime built for this tx.
+    pub fn runtime_account(&self) -> Option<&(Pubkey, AccountSharedData)> {
+        self.runtime_account.as_ref()
+    }
+
+    /// The fees that the payer pays.
+    pub fn fee_details(&self) -> FeeDetails {
+        self.compute_budget_and_limits.fee_details
+    }
+}
+
+/// Puts the account that the runtime built in place of the loaded account
+/// with the same key. A tx that does not list the key gets nothing.
+pub(crate) fn place_runtime_account(
+    load_result: TransactionLoadResult,
+    runtime_account: Option<(Pubkey, AccountSharedData)>,
+) -> TransactionLoadResult {
+    match (load_result, runtime_account) {
+        (TransactionLoadResult::Loaded(mut loaded), Some((key, account))) => {
+            for (loaded_key, loaded_account) in loaded.accounts.iter_mut() {
+                if *loaded_key == key {
+                    *loaded_account = account.clone();
+                }
+            }
+            TransactionLoadResult::Loaded(loaded)
+        }
+        (load_result, _) => load_result,
     }
 }
 
@@ -708,6 +759,50 @@ mod tests {
             sync::Arc,
         },
     };
+
+    #[test]
+    fn the_runtime_account_takes_the_place_of_the_loaded_account() {
+        let key = Pubkey::new_unique();
+        let other = Pubkey::new_unique();
+        let built = AccountSharedData::from(Account {
+            data: vec![7; 4],
+            owner: sysvar::id(),
+            ..Account::default()
+        });
+        let loaded = TransactionLoadResult::Loaded(LoadedTransaction {
+            accounts: vec![
+                (other, AccountSharedData::default()),
+                (key, AccountSharedData::default()),
+            ],
+            ..LoadedTransaction::default()
+        });
+        let TransactionLoadResult::Loaded(placed) =
+            place_runtime_account(loaded, Some((key, built.clone())))
+        else {
+            panic!("the tx stays loaded");
+        };
+        assert_eq!(placed.accounts[1].1, built);
+        assert_eq!(placed.accounts[0].1, AccountSharedData::default());
+    }
+
+    #[test]
+    fn a_tx_that_does_not_list_the_key_gets_no_runtime_account() {
+        let other = Pubkey::new_unique();
+        let loaded = TransactionLoadResult::Loaded(LoadedTransaction {
+            accounts: vec![(other, AccountSharedData::default())],
+            ..LoadedTransaction::default()
+        });
+        let built = AccountSharedData::from(Account {
+            data: vec![7; 4],
+            ..Account::default()
+        });
+        let TransactionLoadResult::Loaded(placed) =
+            place_runtime_account(loaded, Some((Pubkey::new_unique(), built)))
+        else {
+            panic!("the tx stays loaded");
+        };
+        assert_eq!(placed.accounts, vec![(other, AccountSharedData::default())]);
+    }
 
     fn setup_test_logger() {
         let _ = env_logger::Builder::from_env(env_logger::Env::new().default_filter_or("error"))

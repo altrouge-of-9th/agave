@@ -5356,6 +5356,27 @@ impl Blockstore {
         Ok(())
     }
 
+    /// Removes every root above `slot`, so the next start replays the forks
+    /// above it. Returns the removed roots. sol-drivechain restarts with this
+    /// after BMM checkpoints select a branch that splits behind the root.
+    pub fn remove_roots_above(&self, slot: Slot) -> Result<Vec<Slot>> {
+        let removed: Vec<Slot> = self.rooted_slot_iterator(slot.saturating_add(1))?.collect();
+        let mut write_batch = self.get_write_batch()?;
+        for rooted_slot in &removed {
+            self.roots_cf
+                .delete_in_batch(&mut write_batch, *rooted_slot);
+        }
+        self.write_batch(write_batch)?;
+        let max_root = self
+            .roots_cf
+            .iter(IteratorMode::End)?
+            .next()
+            .map(|(rooted_slot, _)| rooted_slot)
+            .unwrap_or(0);
+        self.max_root.store(max_root, Ordering::Relaxed);
+        Ok(removed)
+    }
+
     pub fn mark_slots_as_if_rooted_normally_at_startup(
         &self,
         slots: Vec<(Slot, Option<Hash>)>,
