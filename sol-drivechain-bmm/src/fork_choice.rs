@@ -522,6 +522,43 @@ pub fn pending_stops_fallback(pending: &[u64], tip_height: u64, params: Params) 
         .any(|height| tip_height.saturating_sub(*height) < params.fallback_blocks)
 }
 
+/// The tips that a fallback root waits behind. A bid for the next eCash block
+/// names a bank from after the tip before it, so the root stays below that
+/// bank until the block after the bid comes.
+const FALLBACK_TIPS: usize = 3;
+
+/// The most slots that a fallback keeps above the root, about one hour. Each
+/// bank above the root holds memory, so a slow eCash block cannot grow it
+/// without end.
+pub const FALLBACK_MAX_HOLD_SLOTS: Slot = 9_000;
+
+/// The highest frozen slot when this node first saw each of the last eCash
+/// tips, oldest first.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct TipSlots(Vec<(u64, Slot)>);
+
+impl TipSlots {
+    /// Takes the highest frozen slot when the tip changes.
+    pub fn note(&mut self, tip_height: u64, highest: Slot) {
+        if self.0.last().is_some_and(|(height, _)| *height == tip_height) {
+            return;
+        }
+        self.0.push((tip_height, highest));
+        let drop = self.0.len().saturating_sub(FALLBACK_TIPS);
+        self.0.drain(..drop);
+    }
+
+    /// The highest slot that the stake votes can root in a fallback, when
+    /// `highest` is the highest frozen slot.
+    pub fn fallback_root_cap(&self, highest: Slot) -> Slot {
+        let behind_tips = (self.0.len() == FALLBACK_TIPS)
+            .then(|| self.0.first().map(|(_, slot)| *slot))
+            .flatten()
+            .unwrap_or_default();
+        behind_tips.max(highest.saturating_sub(FALLBACK_MAX_HOLD_SLOTS))
+    }
+}
+
 /// A request to restart from a snapshot at or below `anchor.slot`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Restart {
@@ -1090,6 +1127,43 @@ pub fn set_aside_archives_above(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_fallback_root_waits_two_tips_behind_the_tip() {
+        let mut tips = TipSlots::default();
+        tips.note(100, 10);
+        tips.note(100, 20);
+        tips.note(101, 30);
+        assert_eq!(tips.fallback_root_cap(50), 0);
+        tips.note(102, 40);
+        assert_eq!(tips.fallback_root_cap(50), 10);
+        tips.note(103, 50);
+        assert_eq!(tips.fallback_root_cap(60), 30);
+    }
+
+    #[test]
+    fn a_slow_ecash_block_holds_the_fallback_root_at_most_the_max_hold() {
+        let mut tips = TipSlots::default();
+        for (tip_height, highest) in [(100, 10), (101, 20), (102, 30)] {
+            tips.note(tip_height, highest);
+        }
+        let highest = 30 + FALLBACK_MAX_HOLD_SLOTS + 5;
+        assert_eq!(tips.fallback_root_cap(highest), 35);
+        assert_eq!(TipSlots::default().fallback_root_cap(highest), 35);
+    }
+
+    #[test]
+    fn a_bid_bank_stays_above_the_fallback_root_until_the_block_after_the_bid() {
+        let mut tips = TipSlots::default();
+        tips.note(100, 10);
+        tips.note(101, 20);
+        // The bid for 102 names a bank from after tip 101 came.
+        let bid_bank = 25;
+        tips.note(102, 30);
+        assert!(tips.fallback_root_cap(30) < bid_bank);
+        tips.note(103, 40);
+        assert!(tips.fallback_root_cap(40) < bid_bank);
+    }
 
     const PARAMS: Params = Params {
         root_depth: 2,

@@ -9,7 +9,7 @@ use {
         BMM_BLOCKS_ID, BlockHash, Credits, RecordedBlock, checkpoints,
         fork_choice::{
             self, BankHash, Base, BelowRoot, Checkpoint, Choice, Deposits, ForkBank, Rejection,
-            Restart, Saved,
+            Restart, Saved, TipSlots,
         },
         pairs::{PAIR_WINDOW, pairs},
         recorded_blocks, view,
@@ -47,6 +47,8 @@ pub(crate) struct BmmForkChoice {
     rejected: HashSet<(u64, BankHash)>,
     ancestors: Vec<RecordedBlock>,
     credited_tip: u64,
+    tip_slots: TipSlots,
+    highest: Slot,
 }
 
 impl BmmForkChoice {
@@ -115,6 +117,8 @@ impl BmmForkChoice {
             rejected: HashSet::new(),
             ancestors: Vec::new(),
             credited_tip: 0,
+            tip_slots: TipSlots::default(),
+            highest: 0,
         })
     }
 
@@ -142,6 +146,8 @@ impl BmmForkChoice {
         let Some((tip_height, checkpoints, unmatched)) = checkpoints() else {
             return Ok(());
         };
+        self.tip_slots.note(tip_height, highest);
+        self.highest = highest;
         let recent = tip_height.saturating_sub(fork_choice::params().fallback_blocks);
         for height in unmatched
             .iter()
@@ -280,10 +286,14 @@ impl BmmForkChoice {
         deposits
     }
 
-    /// True when the stake votes move the root, because no checkpoint came for
-    /// the fallback span.
-    pub(crate) fn tower_roots(&self) -> bool {
-        self.choice.fallback
+    /// The highest slot that the stake votes can root. `None` when only BMM
+    /// checkpoints move the root. In a fallback the root stays behind the
+    /// banks that the bids of the last tips name, so a late checkpoint
+    /// still counts.
+    pub(crate) fn tower_root_cap(&self) -> Option<Slot> {
+        self.choice
+            .fallback
+            .then(|| self.tip_slots.fallback_root_cap(self.highest))
     }
 
     /// The bank to build on and vote on: the heaviest bank under the BMM
