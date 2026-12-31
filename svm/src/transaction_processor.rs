@@ -3,7 +3,7 @@ use {
         account_loader::{
             AccountLoader, CheckedTransactionDetails, LoadedTransaction, TransactionCheckResult,
             TransactionLoadResult, ValidatedTransactionDetails, load_transaction,
-            update_rent_exempt_status_for_account, validate_fee_payer,
+            place_runtime_account, update_rent_exempt_status_for_account, validate_fee_payer,
         },
         account_overrides::AccountOverrides,
         message_processor::process_message,
@@ -465,6 +465,13 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
         // in the same batch may modify the same accounts. Transaction order is
         // preserved within entries written to the ledger.
         for (tx, check_result) in sanitized_txs.iter().zip(check_results) {
+            let (check_result, runtime_account) = match check_result {
+                Ok(mut details) => {
+                    let runtime_account = details.runtime_account.take();
+                    (Ok(details), runtime_account)
+                }
+                Err(error) => (Err(error), None),
+            };
             let (validate_result, validate_fees_us) =
                 measure_us!(check_result.and_then(|tx_details| {
                     Self::validate_transaction_nonce_and_fee_payer(
@@ -482,12 +489,15 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
             execute_timings
                 .saturating_add_in_place(ExecuteTimingType::ValidateFeesUs, validate_fees_us);
 
-            let (load_result, single_load_us) = measure_us!(load_transaction(
-                &mut account_loader,
-                tx,
-                validate_result,
-                &mut error_metrics,
-                &environment.rent,
+            let (load_result, single_load_us) = measure_us!(place_runtime_account(
+                load_transaction(
+                    &mut account_loader,
+                    tx,
+                    validate_result,
+                    &mut error_metrics,
+                    &environment.rent,
+                ),
+                runtime_account,
             ));
             load_us = load_us.saturating_add(single_load_us);
 
@@ -687,6 +697,7 @@ impl<FG: ForkGraph> TransactionBatchProcessor<FG> {
         let CheckedTransactionDetails {
             nonce_address,
             compute_budget_and_limits,
+            runtime_account: _,
         } = checked_details;
 
         // If this is a nonce transaction, validate the nonce info.

@@ -103,6 +103,7 @@ members = [
     "svm-measure",
     "svm-timings",
     "svm-type-overrides",
+    "sol-drivechain-bmm",
     "syscalls",
     "syscalls/gen-syscall-list",
     "test-validator",
@@ -502,6 +503,7 @@ solana-svm-measure = { path = "svm-measure", version = "=4.2.2", features = ["ag
 solana-svm-timings = { path = "svm-timings", version = "=4.2.2", features = ["agave-unstable-api"] }
 solana-svm-transaction = ">=4.2.0,<4.3.0"
 solana-svm-type-overrides = { path = "svm-type-overrides", version = "=4.2.2", features = ["agave-unstable-api"] }
+sol-drivechain-bmm = { path = "sol-drivechain-bmm" }
 solana-syscalls = { path = "syscalls", version = "=4.2.2", default-features = false, features = ["agave-unstable-api"] }
 solana-system-interface = { version = ">=3.2.0,<3.3.0", features = ["alloc", "bincode", "serde", "wincode"] }
 solana-system-program = { path = "programs/system", version = "=4.2.2", features = ["agave-unstable-api"] }

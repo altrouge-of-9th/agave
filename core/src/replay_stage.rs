@@ -4,6 +4,7 @@ use {
         banking_stage::update_bank_forks_and_poh_recorder_for_new_tpu_bank,
         banking_trace::BankingTracer,
         block_creation_loop::ReplayHighestFrozen,
+        bmm_fork_choice::{self, BmmForkChoice},
         cluster_info_vote_listener::{
             DuplicateConfirmedSlotsReceiver, GossipVerifiedVoteHashReceiver, VoteTracker,
         },
@@ -874,6 +875,18 @@ impl ReplayStage {
                 r_bank_forks.working_bank()
             };
             let mut last_threshold_failure_slot = 0;
+            let mut bmm_vote_floor: Slot = sol_drivechain_bmm::fork_choice::vote_floor();
+            let mut bmm_choice = BmmForkChoice::new(
+                blockstore.ledger_path(),
+                snapshot_controller.as_ref().map(|controller| {
+                    controller
+                        .snapshot_config()
+                        .full_snapshot_archives_dir
+                        .clone()
+                }),
+                &bank_forks.read().unwrap().root_bank(),
+                &blockstore,
+            );
             // Thread pool to (maybe) replay multiple threads in parallel
             let replay_mode = if replay_forks_threads.get() == 1 {
                 ForkReplayMode::Serial
@@ -1255,9 +1268,39 @@ impl ReplayStage {
                     compute_slot_stats_time.stop();
 
                     let mut select_forks_time = Measure::start("select_forks_time");
-                    let (heaviest_bank, heaviest_bank_on_same_voted_fork) = tbft_structs
+                    let (mut heaviest_bank, mut heaviest_bank_on_same_voted_fork) = tbft_structs
                         .heaviest_subtree_fork_choice
                         .select_forks(&frozen_banks, &tower, &progress, &ancestors, &bank_forks);
+                    if let Some(bmm) = bmm_choice.as_mut() {
+                        if let Err(error) = bmm.update(forks_root, &frozen_banks) {
+                            panic!("cannot write the BMM fork choice state: {error}");
+                        }
+                        let bmm_heaviest =
+                            bmm.heaviest(&tbft_structs.heaviest_subtree_fork_choice, &bank_forks);
+                        if let Some(bmm_heaviest) = &bmm_heaviest
+                            && bmm_heaviest.slot() != heaviest_bank.slot()
+                        {
+                            info!(
+                                "BMM fork choice selects slot {} over slot {}",
+                                bmm_heaviest.slot(),
+                                heaviest_bank.slot()
+                            );
+                            heaviest_bank = bmm_heaviest.clone();
+                            heaviest_bank_on_same_voted_fork = Some(heaviest_bank.clone());
+                        }
+                        if (tower.root() < forks_root || bmm_heaviest.is_some())
+                            && let Some(last) = bmm_fork_choice::fit_tower(
+                                &mut tower,
+                                &my_pubkey,
+                                &vote_account,
+                                forks_root,
+                                &heaviest_bank,
+                            )
+                        {
+                            bmm_vote_floor = bmm_vote_floor.max(last);
+                            heaviest_bank_on_same_voted_fork = Some(heaviest_bank.clone());
+                        }
+                    }
                     select_forks_time.stop();
 
                     let mut select_vote_and_reset_forks_time =
@@ -1276,6 +1319,9 @@ impl ReplayStage {
                         &latest_validator_votes_for_frozen_banks,
                         &tbft_structs.heaviest_subtree_fork_choice,
                     );
+                    // sol-drivechain: after a tower reset, a vote at or below the old last
+                    // vote would repeat an older vote in gossip.
+                    let vote_bank = vote_bank.filter(|(bank, _)| bank.slot() > bmm_vote_floor);
                     select_vote_and_reset_forks_time.stop();
 
                     if vote_bank.is_none() {
@@ -1347,7 +1393,30 @@ impl ReplayStage {
                             wait_to_vote_slot,
                             migration_status.as_ref(),
                             &mut tbft_structs,
+                            bmm_choice.as_ref().is_none_or(BmmForkChoice::tower_roots),
                         );
+                    }
+                    if let Some(bmm) = bmm_choice.as_mut()
+                        && let Some(last) = Self::handle_bmm_root(
+                            bmm,
+                            &mut tower,
+                            &my_pubkey,
+                            &vote_account,
+                            &bank_forks,
+                            &mut progress,
+                            &blockstore,
+                            &leader_schedule_cache,
+                            snapshot_controller.as_deref(),
+                            rpc_subscriptions.as_deref(),
+                            &block_commitment_cache,
+                            &bank_notification_sender,
+                            &mut has_new_vote_been_rooted,
+                            &mut tracked_vote_transactions,
+                            &drop_bank_sender,
+                            &mut tbft_structs,
+                        )
+                    {
+                        bmm_vote_floor = bmm_vote_floor.max(last);
                     }
                     voting_time.stop();
 
@@ -1431,6 +1500,21 @@ impl ReplayStage {
                                 );
                                 last_reset = reset_bank.last_blockhash();
                                 last_reset_bank_descendants = vec![];
+                            }
+
+                            // sol-drivechain: a node that cannot vote still shows the bank that
+                            // it builds on as `processed`, so a BMM bidder reads its branch.
+                            if bmm_choice.is_some() && vote_bank.is_none() {
+                                Self::update_commitment_cache(
+                                    reset_bank.clone(),
+                                    bank_forks.read().unwrap().root(),
+                                    progress
+                                        .get_fork_stats(reset_bank.slot())
+                                        .map(|stats| stats.total_stake)
+                                        .unwrap_or_default(),
+                                    (vote_account, tower.vote_state.clone()),
+                                    &lockouts_sender,
+                                );
                             }
 
                             if let Some(last_voted_slot) = tower.last_voted_slot() {
@@ -2038,6 +2122,13 @@ impl ReplayStage {
         // confirmed, what happens then? Should probably keep track of dumped list and skip things
         // in `duplicate_slots_to_repair` that have already been dumped. Add test.
         duplicate_slots_to_repair.retain(|duplicate_slot, correct_hash| {
+            // sol-drivechain: a BMM switch prunes forks that the stake confirmed.
+            // Such a slot is gone on purpose, so there is nothing to repair.
+            if sol_drivechain_bmm::fork_choice::enabled()
+                && bank_forks.read().unwrap().get(*duplicate_slot).is_none()
+            {
+                return false;
+            }
             // Should not dump duplicate slots if there is currently a poh bank building
             // on top of that slot, as BankingStage might still be referencing/touching that state
             // concurrently.
@@ -2911,7 +3002,11 @@ impl ReplayStage {
                 ("leader", next_leader_id.to_string(), String),
             );
 
-            if !Self::check_propagation_for_start_leader(poh_slot, parent_slot, progress_map) {
+            // sol-drivechain: a leader on a branch that BMM selects keeps its
+            // slots, even when a stake majority ignores its blocks.
+            if !sol_drivechain_bmm::fork_choice::enabled()
+                && !Self::check_propagation_for_start_leader(poh_slot, parent_slot, progress_map)
+            {
                 let latest_unconfirmed_leader_slot = progress_map
                     .get_latest_leader_slot_must_exist(parent_slot)
                     .expect(
@@ -3047,16 +3142,21 @@ impl ReplayStage {
         wait_to_vote_slot: Option<Slot>,
         migration_status: &MigrationStatus,
         tbft_structs: &mut TowerBFTStructures,
+        tower_roots: bool,
     ) {
         assert!(!migration_status.is_alpenglow_enabled());
         if bank.is_empty() {
             datapoint_info!("replay_stage-voted_empty_bank", ("slot", bank.slot(), i64));
         }
         trace!("handle votable bank {}", bank.slot());
-        let new_root = tower.record_bank_vote(bank).filter(|root| {
-            // We do not root during the migration - post genesis rooting is handled by votor
-            migration_status.should_report_commitment_or_root(*root)
-        });
+        let new_root = tower
+            .record_bank_vote(bank)
+            .filter(|root| {
+                // We do not root during the migration - post genesis rooting is handled by votor
+                migration_status.should_report_commitment_or_root(*root)
+            })
+            // sol-drivechain: BMM checkpoints move the root, except in a fallback.
+            .filter(|_| tower_roots);
 
         if let Some(new_root) = new_root {
             let highest_super_majority_root = Some(
@@ -4953,6 +5053,88 @@ impl ReplayStage {
             }
         }
         duplicate_confirmed_forks
+    }
+
+    /// sol-drivechain: moves the root to the BMM anchor, and stops the process
+    /// when a branch that splits behind the root holds more checkpoints.
+    #[allow(clippy::too_many_arguments)]
+    fn handle_bmm_root(
+        bmm: &mut BmmForkChoice,
+        tower: &mut Tower,
+        my_pubkey: &Pubkey,
+        vote_account: &Pubkey,
+        bank_forks: &RwLock<BankForks>,
+        progress: &mut ProgressMap,
+        blockstore: &Blockstore,
+        leader_schedule_cache: &Arc<LeaderScheduleCache>,
+        snapshot_controller: Option<&SnapshotController>,
+        rpc_subscriptions: Option<&RpcSubscriptions>,
+        block_commitment_cache: &Arc<RwLock<BlockCommitmentCache>>,
+        bank_notification_sender: &Option<BankNotificationSenderConfig>,
+        has_new_vote_been_rooted: &mut bool,
+        tracked_vote_transactions: &mut Vec<TrackedVoteTransaction>,
+        drop_bank_sender: &Sender<Vec<BankWithScheduler>>,
+        tbft_structs: &mut TowerBFTStructures,
+    ) -> Option<Slot> {
+        let root = bank_forks.read().unwrap().root();
+        bmm_fork_choice::prune_answers(blockstore.lowest_slot());
+        match bmm.take_restart(root) {
+            Ok(None) => (),
+            Ok(Some(restart)) => {
+                error!(
+                    "BMM checkpoints up to eCash height {} select a branch that splits behind \
+                     root {root}. The validator stops, and its next start loads a snapshot at or \
+                     below anchor slot {}.",
+                    restart.trigger_height, restart.anchor.slot
+                );
+                std::process::exit(bmm_fork_choice::RESTART_EXIT_CODE);
+            }
+            Err(error) => panic!("cannot make the BMM restart request: {error}"),
+        }
+        let new_root = match bmm.take_new_root(root) {
+            Ok(Some(new_root)) => new_root,
+            Ok(None) => return None,
+            Err(error) => panic!("cannot write the BMM anchors: {error}"),
+        };
+        info!("BMM fork choice moves the root from {root} to anchor {new_root}");
+        let highest_super_majority_root = Some(
+            block_commitment_cache
+                .read()
+                .unwrap()
+                .highest_super_majority_root(),
+        );
+        let parent_slot = bank_forks
+            .read()
+            .unwrap()
+            .get(new_root)
+            .map(|bank| bank.parent_slot())
+            .unwrap_or(root);
+        Self::check_and_handle_new_root(
+            my_pubkey,
+            parent_slot,
+            new_root,
+            bank_forks,
+            progress,
+            blockstore,
+            leader_schedule_cache,
+            snapshot_controller,
+            rpc_subscriptions,
+            highest_super_majority_root,
+            bank_notification_sender,
+            has_new_vote_been_rooted,
+            tracked_vote_transactions,
+            drop_bank_sender,
+            tbft_structs,
+        );
+        let heaviest = bank_forks.read().unwrap().get(
+            tbft_structs
+                .heaviest_subtree_fork_choice
+                .best_overall_slot()
+                .0,
+        );
+        heaviest.and_then(|heaviest| {
+            bmm_fork_choice::fit_tower(tower, my_pubkey, vote_account, new_root, &heaviest)
+        })
     }
 
     #[allow(clippy::too_many_arguments)]

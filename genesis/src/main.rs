@@ -66,6 +66,7 @@ use {
 
 /// In order to satisfy the VAT we need to fund all vote accounts
 /// This corresponds to 100 epochs worth of VAT
+#[allow(dead_code)]
 const DEFAULT_VAT_MINIMUM_LAMPORTS: u64 = DEFAULT_VAT_TO_BURN_PER_EPOCH * 100;
 
 pub enum AccountFileFormat {
@@ -278,8 +279,10 @@ fn add_validator_accounts(
             .map(|bls_pubkey| bls_pubkey.0)
             .unwrap_or([0u8; BLS_PUBLIC_KEY_COMPRESSED_SIZE]);
         // Vote account needs enough lamports for rent exemption plus VAT
-        let vote_account_lamports =
-            rent.minimum_balance(VoteStateV4::size_of()) + DEFAULT_VAT_MINIMUM_LAMPORTS;
+        // sol-drivechain: the genesis deactivates SIMD-0357, so no Validator
+        // Admission Ticket is ever burnt. A reserve for it would be money that
+        // no Bitcoin backs, and only the peg may change the money supply.
+        let vote_account_lamports = rent.minimum_balance(VoteStateV4::size_of());
         let vote_account = vote_state::create_v4_account_with_authorized(
             identity_pubkey,
             identity_pubkey,
@@ -320,6 +323,18 @@ fn rent_exempt_check(stake_lamports: u64, exempt: u64) -> io::Result<()> {
 
 #[allow(deprecated)]
 #[allow(clippy::cognitive_complexity)]
+/// sol-drivechain: the account that gives every validator the same BMM
+/// values. No tx can write it.
+fn bmm_params_account(params: &sol_drivechain_bmm::ChainParams, rent: &Rent) -> AccountSharedData {
+    let data = params.to_data().to_vec();
+    AccountSharedData::from(Account {
+        lamports: rent.minimum_balance(data.len()),
+        data,
+        owner: solana_sdk_ids::sysvar::id(),
+        ..Account::default()
+    })
+}
+
 fn main() -> Result<(), Box<dyn error::Error>> {
     let default_faucet_pubkey = solana_cli_config::Config::default().keypair_path;
     let fee_rate_governor = FeeRateGovernor::default();
@@ -673,6 +688,38 @@ fn main() -> Result<(), Box<dyn error::Error>> {
                 .long("alpenglow")
                 .help("Whether we use Alpenglow consensus."),
         )
+        .arg(
+            Arg::with_name("bmm_sidechain_slot")
+                .long("bmm-sidechain-slot")
+                .value_name("SLOT")
+                .takes_value(true)
+                .default_value("8")
+                .help("The BIP300 slot of the sidechain on eCash."),
+        )
+        .arg(
+            Arg::with_name("bmm_confirmations")
+                .long("bmm-confirmations")
+                .value_name("N")
+                .takes_value(true)
+                .default_value("6")
+                .help("The eCash blocks on top of a block before a BMM settle for it can run."),
+        )
+        .arg(
+            Arg::with_name("bmm_root_depth")
+                .long("bmm-root-depth")
+                .value_name("K")
+                .takes_value(true)
+                .default_value("2")
+                .help("The eCash blocks on top of a BMM checkpoint before its block is a root."),
+        )
+        .arg(
+            Arg::with_name("bmm_fallback_blocks")
+                .long("bmm-fallback-blocks")
+                .value_name("L")
+                .takes_value(true)
+                .default_value("6")
+                .help("The eCash blocks without a BMM checkpoint before the stake votes root."),
+        )
         .get_matches();
 
     let ledger_path = PathBuf::from(matches.value_of("ledger_path").unwrap());
@@ -815,6 +862,17 @@ fn main() -> Result<(), Box<dyn error::Error>> {
 
     let commission = value_t_or_exit!(matches, "vote_commission_percentage", u8);
     let rent = genesis_config.rent.clone();
+
+    let bmm_params = sol_drivechain_bmm::ChainParams {
+        sidechain_slot: value_t_or_exit!(matches, "bmm_sidechain_slot", u8),
+        confirmations: value_t_or_exit!(matches, "bmm_confirmations", u64),
+        root_depth: value_t_or_exit!(matches, "bmm_root_depth", u64),
+        fallback_blocks: value_t_or_exit!(matches, "bmm_fallback_blocks", u64),
+    };
+    genesis_config.add_account(
+        sol_drivechain_bmm::BMM_PARAMS_ID,
+        bmm_params_account(&bmm_params, &rent),
+    );
 
     let is_alpenglow = matches.is_present("alpenglow");
 
@@ -1003,6 +1061,27 @@ mod tests {
         std::{collections::HashMap, fs::remove_file, io::Write, path::Path},
         test_case::test_case,
     };
+
+    #[test]
+    fn the_bmm_params_account_holds_the_values_and_its_rent() {
+        let params = sol_drivechain_bmm::ChainParams {
+            sidechain_slot: 8,
+            confirmations: 2,
+            root_depth: 2,
+            fallback_blocks: 8,
+        };
+        let rent = Rent::default();
+        let account = bmm_params_account(&params, &rent);
+        assert_eq!(
+            sol_drivechain_bmm::ChainParams::read(account.data()),
+            Some(params)
+        );
+        assert_eq!(
+            account.lamports(),
+            rent.minimum_balance(account.data().len())
+        );
+        assert_eq!(account.owner(), &solana_sdk_ids::sysvar::id());
+    }
 
     #[test]
     fn test_append_primordial_accounts_to_genesis() {

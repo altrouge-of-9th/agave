@@ -2159,6 +2159,18 @@ fn post_process_restored_tower(
 
     let restored_tower = restored_tower.and_then(|tower| {
         let root_bank = bank_forks.root_bank();
+        // sol-drivechain: the tower root runs ahead of a BMM root, and such a
+        // tower would stop the votes until its last vote.
+        if sol_drivechain_bmm::fork_choice::enabled() && tower.root() > root_bank.slot() {
+            should_require_tower = false;
+            // Gossip still holds the old votes, and a vote at or below them panics.
+            if let Some(last) = tower.last_voted_slot() {
+                sol_drivechain_bmm::fork_choice::raise_vote_floor(last);
+            }
+            return Err(crate::consensus::TowerError::FatallyInconsistent(
+                "the tower root is above the BMM root",
+            ));
+        }
         let slot_history = root_bank
             .get_slot_history()
             .expect("slot history must exist");
@@ -2399,6 +2411,15 @@ fn load_blockstore(
     // following boot sequence (esp BankForks) could set root. so stash the original value
     // of blockstore root away here as soon as possible.
     let original_blockstore_root = blockstore.max_root();
+    // sol-drivechain: each slot of this ledger that this node froze before
+    // takes the answer of that run, so an eCash reorg since cannot stop it.
+    sol_drivechain_bmm::answers::answers().set_replay_root(
+        blockstore
+            .highest_slot()
+            .ok()
+            .flatten()
+            .unwrap_or(original_blockstore_root),
+    );
     process_options.halt_at_slot = blockstore.highest_slot().unwrap_or(None);
 
     let enable_rpc_transaction_history =
@@ -2588,7 +2609,10 @@ impl<'a> ProcessBlockStore<'a> {
         // Load and post process tower
         let tower = {
             let restored_tower = Tower::restore(self.config.tower_storage.as_ref(), self.id);
-            if let Ok(tower) = &restored_tower {
+            // sol-drivechain: BMM moves the root, so the tower root must not.
+            if let Ok(tower) = &restored_tower
+                && !sol_drivechain_bmm::fork_choice::enabled()
+            {
                 // reconciliation attempt 1 of 2 with tower
                 reconcile_blockstore_roots_with_external_source(
                     ExternalRootSource::Tower(tower.root()),

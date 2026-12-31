@@ -146,6 +146,48 @@ fn new_response<T>(bank: &Bank, value: T) -> RpcResponse<T> {
     }
 }
 
+/// sol-drivechain: the bank of the BMM finalized slot, or an error when the
+/// bank forks no longer hold it.
+#[allow(clippy::result_large_err)]
+fn bmm_finalized_bank(
+    bank_forks: &BankForks,
+    slot: Slot,
+) -> std::result::Result<Arc<Bank>, RpcCustomError> {
+    // A bank below the root reads the accounts of the newer roots, which a
+    // fallback rooted, so it cannot serve the finalized state.
+    if slot < bank_forks.root() {
+        return Err(RpcCustomError::BlockNotAvailable { slot });
+    }
+    bank_forks
+        .get(slot)
+        .ok_or(RpcCustomError::BlockNotAvailable { slot })
+}
+
+/// sol-drivechain: an error when a bank at `slot` lies below the root, so
+/// its account reads show the state of a newer root.
+#[allow(clippy::result_large_err)]
+fn bmm_verify_below_root(
+    bmm: bool,
+    slot: Slot,
+    root: Slot,
+) -> std::result::Result<(), RpcCustomError> {
+    if bmm && slot < root {
+        return Err(RpcCustomError::BlockNotAvailable { slot });
+    }
+    Ok(())
+}
+
+/// sol-drivechain: `getSlot` at `finalized`, which needs no bank.
+fn bmm_final_slot(final_root: Slot, min_context_slot: Option<Slot>) -> Result<Slot> {
+    if min_context_slot.is_some_and(|min_context_slot| final_root < min_context_slot) {
+        return Err(RpcCustomError::MinContextSlotNotReached {
+            context_slot: final_root,
+        }
+        .into());
+    }
+    Ok(final_root)
+}
+
 fn is_finalized(
     block_commitment_cache: &BlockCommitmentCache,
     bank: &Bank,
@@ -273,7 +315,7 @@ impl JsonRpcRequestProcessor {
             commitment,
             min_context_slot,
         } = config;
-        let bank = self.bank(commitment);
+        let bank = self.checked_bank(commitment)?;
         if let Some(min_context_slot) = min_context_slot
             && bank.slot() < min_context_slot
         {
@@ -341,6 +383,34 @@ impl JsonRpcRequestProcessor {
             accounts.sort_unstable_by(|(addr_a, _), (addr_b, _)| Ord::cmp(addr_a, addr_b));
         }
         Ok(accounts)
+    }
+
+    /// sol-drivechain: fails a read whose bank fell below the root while the
+    /// read ran, because it then read the accounts of a fallback root.
+    #[allow(clippy::result_large_err)]
+    fn verify_finalized(&self, bank: &Bank) -> std::result::Result<(), RpcCustomError> {
+        bmm_verify_below_root(
+            sol_drivechain_bmm::fork_choice::enabled(),
+            bank.slot(),
+            self.bank_forks.read().unwrap().root(),
+        )
+    }
+
+    /// sol-drivechain: the bank of `commitment`. While the BMM final root is
+    /// below the root, a `finalized` read fails.
+    #[allow(clippy::result_large_err)]
+    fn checked_bank(
+        &self,
+        commitment: Option<CommitmentConfig>,
+    ) -> std::result::Result<Arc<Bank>, RpcCustomError> {
+        let level = commitment.unwrap_or_default().commitment;
+        if level != CommitmentLevel::Finalized || !sol_drivechain_bmm::fork_choice::enabled() {
+            return Ok(self.bank(commitment));
+        }
+        // The fork choice sets the final root before it moves the bank forks
+        // root there, so a read never sees a gap between the two.
+        let slot = sol_drivechain_bmm::fork_choice::final_root();
+        bmm_finalized_bank(&self.bank_forks.read().unwrap(), slot)
     }
 
     #[allow(deprecated)]
@@ -552,6 +622,7 @@ impl JsonRpcRequestProcessor {
             })
             .await
             .expect("rpc: get_encoded_account panicked")?;
+        self.verify_finalized(&bank)?;
         Ok(new_response(&bank, response))
     }
 
@@ -584,6 +655,7 @@ impl JsonRpcRequestProcessor {
                     .expect("rpc: get_encoded_account panicked")?,
             );
         }
+        self.verify_finalized(&bank)?;
         Ok(new_response(&bank, accounts))
     }
 
@@ -591,9 +663,10 @@ impl JsonRpcRequestProcessor {
         &self,
         data_len: usize,
         commitment: Option<CommitmentConfig>,
-    ) -> u64 {
-        self.bank(commitment)
-            .get_minimum_balance_for_rent_exemption(data_len)
+    ) -> Result<u64> {
+        Ok(self
+            .checked_bank(commitment)?
+            .get_minimum_balance_for_rent_exemption(data_len))
     }
 
     pub async fn get_program_accounts(
@@ -660,6 +733,7 @@ impl JsonRpcRequestProcessor {
                 })
                 .collect::<Result<Vec<_>>>()?
         };
+        self.verify_finalized(&bank)?;
         Ok(match with_context {
             true => OptionalContext::Context(new_response(&bank, accounts)),
             false => OptionalContext::NoContext(accounts),
@@ -896,8 +970,8 @@ impl JsonRpcRequestProcessor {
     pub fn get_inflation_governor(
         &self,
         commitment: Option<CommitmentConfig>,
-    ) -> RpcInflationGovernor {
-        self.bank(commitment).inflation().into()
+    ) -> Result<RpcInflationGovernor> {
+        Ok(self.checked_bank(commitment)?.inflation().into())
     }
 
     pub fn get_inflation_rate(&self) -> RpcInflationRate {
@@ -939,7 +1013,9 @@ impl JsonRpcRequestProcessor {
         config: RpcContextConfig,
     ) -> Result<RpcResponse<u64>> {
         let bank = self.get_bank_with_config(config)?;
-        Ok(new_response(&bank, bank.get_balance(pubkey)))
+        let balance = bank.get_balance(pubkey);
+        self.verify_finalized(&bank)?;
+        Ok(new_response(&bank, balance))
     }
 
     pub fn confirm_transaction(
@@ -947,7 +1023,7 @@ impl JsonRpcRequestProcessor {
         signature: &Signature,
         commitment: Option<CommitmentConfig>,
     ) -> Result<RpcResponse<bool>> {
-        let bank = self.bank(commitment);
+        let bank = self.checked_bank(commitment)?;
         let status = bank.get_signature_status(signature);
         match status {
             Some(status) => Ok(new_response(&bank, status.is_ok())),
@@ -966,6 +1042,16 @@ impl JsonRpcRequestProcessor {
     }
 
     fn get_slot(&self, config: RpcContextConfig) -> Result<Slot> {
+        // sol-drivechain: the finalized slot needs no account state, so it
+        // stays readable in a fallback.
+        if config.commitment.unwrap_or_default().commitment == CommitmentLevel::Finalized
+            && sol_drivechain_bmm::fork_choice::enabled()
+        {
+            return bmm_final_slot(
+                sol_drivechain_bmm::fork_choice::final_root(),
+                config.min_context_slot,
+            );
+        }
         let bank = self.get_bank_with_config(config)?;
         Ok(bank.slot())
     }
@@ -994,7 +1080,7 @@ impl JsonRpcRequestProcessor {
         start_slot: Slot,
         limit: usize,
     ) -> Result<Vec<Pubkey>> {
-        let bank = self.bank(commitment);
+        let bank = self.checked_bank(commitment)?;
 
         let (mut epoch, mut slot_index) =
             bank.epoch_schedule().get_epoch_and_slot_index(start_slot);
@@ -1065,7 +1151,7 @@ impl JsonRpcRequestProcessor {
         config: Option<RpcLargestAccountsConfig>,
     ) -> RpcCustomResult<RpcResponse<Vec<RpcAccountBalance>>> {
         let config = config.unwrap_or_default();
-        let bank = self.bank(config.commitment);
+        let bank = self.checked_bank(config.commitment)?;
 
         if let Some((slot, accounts)) = self.get_cached_largest_accounts(&config.filter) {
             Ok(RpcResponse {
@@ -1109,6 +1195,7 @@ impl JsonRpcRequestProcessor {
                 })
                 .collect::<Vec<RpcAccountBalance>>();
 
+            self.verify_finalized(&bank)?;
             self.set_cached_largest_accounts(&config.filter, bank.slot(), &accounts);
             Ok(new_response(&bank, accounts))
         }
@@ -1119,7 +1206,7 @@ impl JsonRpcRequestProcessor {
         config: Option<RpcSupplyConfig>,
     ) -> RpcCustomResult<RpcResponse<RpcSupply>> {
         let config = config.unwrap_or_default();
-        let bank = self.bank(config.commitment);
+        let bank = self.checked_bank(config.commitment)?;
         let non_circulating_supply =
             self.calculate_non_circulating_supply(&bank)
                 .await
@@ -1137,6 +1224,7 @@ impl JsonRpcRequestProcessor {
                 .collect()
         };
 
+        self.verify_finalized(&bank)?;
         Ok(new_response(
             &bank,
             RpcSupply {
@@ -1160,7 +1248,7 @@ impl JsonRpcRequestProcessor {
             None
         };
 
-        let bank = self.bank(config.commitment);
+        let bank = self.checked_bank(config.commitment)?;
         let commission_rate_in_basis_points = bank
             .feature_set
             .is_active(&agave_feature_set::commission_rate_in_basis_points::id());
@@ -1640,7 +1728,7 @@ impl JsonRpcRequestProcessor {
         signature: Signature,
         commitment: Option<CommitmentConfig>,
     ) -> Result<Option<RpcSignatureConfirmation>> {
-        let bank = self.bank(commitment);
+        let bank = self.checked_bank(commitment)?;
         Ok(self
             .get_transaction_status(signature, &bank)
             .map(|transaction_status| {
@@ -1659,7 +1747,7 @@ impl JsonRpcRequestProcessor {
         signature: Signature,
         commitment: Option<CommitmentConfig>,
     ) -> Result<Option<transaction::Result<()>>> {
-        let bank = self.bank(commitment);
+        let bank = self.checked_bank(commitment)?;
         Ok(bank
             .get_signature_status_slot(&signature)
             .map(|(_, status)| status))
@@ -2011,7 +2099,7 @@ impl JsonRpcRequestProcessor {
         pubkey: &Pubkey,
         commitment: Option<CommitmentConfig>,
     ) -> Result<RpcResponse<UiTokenAmount>> {
-        let bank = self.bank(commitment);
+        let bank = self.checked_bank(commitment)?;
         let account = bank.get_account(pubkey).ok_or_else(|| {
             Error::invalid_params("Invalid param: could not find account".to_string())
         })?;
@@ -2027,6 +2115,7 @@ impl JsonRpcRequestProcessor {
             .expect("Token account mint should be convertible to Pubkey");
         let (_, data) = get_mint_owner_and_additional_data(&bank, mint)?;
         let balance = token_amount_to_ui_amount_v3(token_account.base.amount, &data);
+        self.verify_finalized(&bank)?;
         Ok(new_response(&bank, balance))
     }
 
@@ -2035,7 +2124,7 @@ impl JsonRpcRequestProcessor {
         mint: &Pubkey,
         commitment: Option<CommitmentConfig>,
     ) -> Result<RpcResponse<UiTokenAmount>> {
-        let bank = self.bank(commitment);
+        let bank = self.checked_bank(commitment)?;
         let mint_account = bank.get_account(mint).ok_or_else(|| {
             Error::invalid_params("Invalid param: could not find account".to_string())
         })?;
@@ -2066,6 +2155,7 @@ impl JsonRpcRequestProcessor {
                 scaled_ui_amount_config,
             },
         );
+        self.verify_finalized(&bank)?;
         Ok(new_response(&bank, supply))
     }
 
@@ -2074,7 +2164,7 @@ impl JsonRpcRequestProcessor {
         mint: Pubkey,
         commitment: Option<CommitmentConfig>,
     ) -> Result<RpcResponse<Vec<RpcTokenAccountBalance>>> {
-        let bank = self.bank(commitment);
+        let bank = self.checked_bank(commitment)?;
         let (mint_owner, data) = get_mint_owner_and_additional_data(&bank, &mint)?;
         if !is_known_spl_token_id(&mint_owner) {
             return Err(Error::invalid_params(
@@ -2122,6 +2212,7 @@ impl JsonRpcRequestProcessor {
             })
             .collect::<Result<Vec<_>>>()?;
 
+        self.verify_finalized(&bank)?;
         Ok(new_response(&bank, token_balances))
     }
 
@@ -2176,6 +2267,7 @@ impl JsonRpcRequestProcessor {
                 })
                 .collect::<Result<Vec<_>>>()?
         };
+        self.verify_finalized(&bank)?;
         Ok(new_response(&bank, accounts))
     }
 
@@ -2242,6 +2334,7 @@ impl JsonRpcRequestProcessor {
                 })
                 .collect::<Result<Vec<_>>>()?
         };
+        self.verify_finalized(&bank)?;
         Ok(new_response(&bank, accounts))
     }
 
@@ -2825,10 +2918,85 @@ pub mod rpc_minimal {
             options: Option<RpcLeaderScheduleConfigWrapper>,
             config: Option<RpcLeaderScheduleConfig>,
         ) -> Result<Option<RpcLeaderSchedule>>;
+
+        /// sol-drivechain: takes BMM pairs `[eCash height, bank hash, payee]`,
+        /// both in base58, and gives one result per pair.
+        #[rpc(meta, name = "bmmPublishPairs")]
+        fn bmm_publish_pairs(
+            &self,
+            meta: Self::Metadata,
+            pairs: Vec<(u64, String, String)>,
+        ) -> Result<Vec<String>>;
+
+        /// sol-drivechain: the BMM pairs at or above an eCash height, at most
+        /// `MAX_PAIRS_REPLY`.
+        #[rpc(meta, name = "bmmGetPairs")]
+        fn bmm_get_pairs(
+            &self,
+            meta: Self::Metadata,
+            from_height: u64,
+        ) -> Result<Vec<(u64, String, String)>>;
     }
+
+    /// sol-drivechain: the most pairs in one `bmmGetPairs` reply.
+    pub const MAX_PAIRS_REPLY: usize = 8192;
 
     pub struct MinimalImpl;
     impl Minimal for MinimalImpl {
+        fn bmm_publish_pairs(
+            &self,
+            _meta: Self::Metadata,
+            pairs: Vec<(u64, String, String)>,
+        ) -> Result<Vec<String>> {
+            use sol_drivechain_bmm::pairs::{Pair, Publish};
+            let parse = |text: &str| {
+                Pubkey::from_str(text)
+                    .map(|key| key.to_bytes())
+                    .map_err(|_| Error::invalid_params(format!("{text} is not base58 of 32 bytes")))
+            };
+            pairs
+                .into_iter()
+                .map(|(height, block, payee)| {
+                    let pair = Pair {
+                        block: parse(&block)?,
+                        payee: parse(&payee)?,
+                    };
+                    let outcome = sol_drivechain_bmm::pairs::pairs()
+                        .publish(height, pair, sol_drivechain_bmm::view())
+                        .map_err(|error| {
+                            warn!("cannot store a BMM pair: {error}");
+                            Error::internal_error()
+                        })?;
+                    Ok(match outcome {
+                        Publish::New => {
+                            info!("BMM: a new pair for eCash height {height}: block {block}");
+                            "new".to_owned()
+                        }
+                        Publish::Known => "known".to_owned(),
+                        Publish::Refused(reason) => format!("refused: {reason}"),
+                    })
+                })
+                .collect()
+        }
+
+        fn bmm_get_pairs(
+            &self,
+            _meta: Self::Metadata,
+            from_height: u64,
+        ) -> Result<Vec<(u64, String, String)>> {
+            Ok(sol_drivechain_bmm::pairs::pairs()
+                .from_height_limited(from_height, MAX_PAIRS_REPLY)
+                .into_iter()
+                .map(|(height, pair)| {
+                    (
+                        height,
+                        Pubkey::new_from_array(pair.block).to_string(),
+                        Pubkey::new_from_array(pair.payee).to_string(),
+                    )
+                })
+                .collect())
+        }
+
         type Metadata = JsonRpcRequestProcessor;
 
         fn get_balance(
@@ -2968,7 +3136,7 @@ pub mod rpc_minimal {
                 let _ = verify_pubkey(identity)?;
             }
 
-            let bank = meta.bank(config.commitment);
+            let bank = meta.checked_bank(config.commitment)?;
             let slot = slot.unwrap_or_else(|| bank.slot());
             let epoch = bank.epoch_schedule().get_epoch(slot);
 
@@ -3064,7 +3232,7 @@ pub mod rpc_bank {
             if data_len as u64 > solana_system_interface::MAX_PERMITTED_DATA_LENGTH {
                 return Err(Error::invalid_request());
             }
-            Ok(meta.get_minimum_balance_for_rent_exemption(data_len, commitment))
+            meta.get_minimum_balance_for_rent_exemption(data_len, commitment)
         }
 
         fn get_inflation_governor(
@@ -3073,7 +3241,7 @@ pub mod rpc_bank {
             commitment: Option<CommitmentConfig>,
         ) -> Result<RpcInflationGovernor> {
             debug!("get_inflation_governor rpc request received");
-            Ok(meta.get_inflation_governor(commitment))
+            meta.get_inflation_governor(commitment)
         }
 
         fn get_inflation_rate(&self, meta: Self::Metadata) -> Result<RpcInflationRate> {
@@ -3139,7 +3307,7 @@ pub mod rpc_bank {
                 None
             };
 
-            let bank = meta.bank(config.commitment);
+            let bank = meta.checked_bank(config.commitment)?;
             let (first_slot, last_slot) = match config.range {
                 None => (
                     bank.epoch_schedule().get_first_slot_in_epoch(bank.epoch()),
@@ -3815,7 +3983,7 @@ pub mod rpc_full {
             let pubkey = verify_pubkey(&pubkey_str)?;
 
             let config = config.unwrap_or_default();
-            let bank = meta.bank(config.commitment);
+            let bank = meta.checked_bank(config.commitment)?;
 
             let blockhash = if let Some(blockhash) = config.recent_blockhash {
                 verify_hash(&blockhash)?
@@ -5150,6 +5318,61 @@ pub mod tests {
         fn leader_pubkey(&self) -> Pubkey {
             *self.working_bank().leader_id()
         }
+    }
+
+    #[test]
+    fn test_bmm_final_slot_compares_the_min_context_slot_to_the_final_root() {
+        assert_eq!(bmm_final_slot(40, None).unwrap(), 40);
+        assert_eq!(bmm_final_slot(40, Some(40)).unwrap(), 40);
+        assert!(bmm_final_slot(40, Some(41)).is_err());
+    }
+
+    #[test]
+    fn test_bmm_finalized_bank_fails_when_the_bank_is_gone() {
+        let genesis = create_genesis_config(100);
+        let bank = Bank::new_for_tests(&genesis.genesis_config);
+        let bank_forks = BankForks::new_rw_arc(bank);
+        let forks = bank_forks.read().unwrap();
+        assert_eq!(bmm_finalized_bank(&forks, 0).unwrap().slot(), 0);
+        assert!(matches!(
+            bmm_finalized_bank(&forks, 5),
+            Err(RpcCustomError::BlockNotAvailable { slot: 5 })
+        ));
+    }
+
+    #[test]
+    fn test_bmm_read_fails_when_the_root_passes_its_bank_during_the_read() {
+        let genesis = create_genesis_config(100);
+        let bank = Bank::new_for_tests(&genesis.genesis_config);
+        let bank_forks = BankForks::new_rw_arc(bank);
+        let finalized = bmm_finalized_bank(&bank_forks.read().unwrap(), 0).unwrap();
+        let child = Bank::new_from_parent(finalized.clone(), SlotLeader::default(), 1);
+        bank_forks.write().unwrap().insert(child);
+        bank_forks.write().unwrap().set_root(1, None, Some(0));
+        let root = bank_forks.read().unwrap().root();
+        assert!(matches!(
+            bmm_verify_below_root(true, finalized.slot(), root),
+            Err(RpcCustomError::BlockNotAvailable { slot: 0 })
+        ));
+        assert!(bmm_verify_below_root(true, 1, root).is_ok());
+        assert!(bmm_verify_below_root(false, finalized.slot(), root).is_ok());
+    }
+
+    #[test]
+    fn test_bmm_finalized_bank_fails_below_a_fallback_root() {
+        let genesis = create_genesis_config(100);
+        let bank = Bank::new_for_tests(&genesis.genesis_config);
+        let bank_forks = BankForks::new_rw_arc(bank);
+        let root = bank_forks.read().unwrap().root_bank();
+        let child = Bank::new_from_parent(root, SlotLeader::default(), 1);
+        bank_forks.write().unwrap().insert(child);
+        bank_forks.write().unwrap().set_root(1, None, Some(0));
+        let forks = bank_forks.read().unwrap();
+        assert!(matches!(
+            bmm_finalized_bank(&forks, 0),
+            Err(RpcCustomError::BlockNotAvailable { slot: 0 })
+        ));
+        assert_eq!(bmm_finalized_bank(&forks, 1).unwrap().slot(), 1);
     }
 
     #[test]

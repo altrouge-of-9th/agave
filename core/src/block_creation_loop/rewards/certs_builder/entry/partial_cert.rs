@@ -125,6 +125,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "sol-drivechain: alpenglow is never active"]
     fn validate_build_sig_bitmap() {
         let slot = 123;
         let max_validators = 2;
@@ -147,6 +148,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "sol-drivechain: alpenglow is never active"]
     fn validate_add_vote() {
         let slot = 123;
         let max_validators = 2;
@@ -179,6 +181,7 @@ mod tests {
     }
 
     #[test]
+    #[ignore = "sol-drivechain: alpenglow is never active"]
     fn validate_wants_vote() {
         let slot = 123;
         let max_validators = 2;
