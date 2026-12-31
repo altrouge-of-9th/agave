@@ -20,7 +20,7 @@
 //! the active eCash chain dropped never counts.
 
 use {
-    crate::{BlockHash, Credits, RecordAnswer, RecordedBlock},
+    crate::{BlockHash, Credits, RecordAnswer, RecordedBlock, history::RootHistory},
     std::{
         collections::{HashMap, HashSet},
         fs,
@@ -44,7 +44,7 @@ pub const DEFAULT_FALLBACK_BLOCKS: u64 = 6;
 
 /// The anchors stay this many eCash blocks below the tip, the same window that
 /// the view reads at start.
-const ANCHOR_WINDOW: u64 = 4032;
+pub const ANCHOR_WINDOW: u64 = 4032;
 
 /// The file in the ledger directory that keeps the anchors and the restart
 /// request.
@@ -409,20 +409,34 @@ pub struct Ancestor {
 
 /// The banks below the root that this node holds.
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct BelowRoot {
+pub struct BelowRoot<'a> {
     /// The saved anchors. Each one counts only its own checkpoint.
     pub anchors: Vec<Anchor>,
     /// The blocks of the block record of the root.
     pub ancestors: HashMap<BankHash, Ancestor>,
+    known_hashes: Option<&'a HashSet<BankHash>>,
+    known_history: Option<&'a RootHistory>,
 }
 
-impl BelowRoot {
+impl<'a> BelowRoot<'a> {
     /// Checks the credits of each block of the block record against the
     /// active eCash chain. `lag` is the deposit lag of the root bank.
     pub fn new(
         anchors: &[Anchor],
         record: &[RecordedBlock],
         lag: Option<u64>,
+        mut active_block: impl FnMut(u64) -> Option<BlockHash>,
+    ) -> Self {
+        Self::new_with_known_hashes(anchors, record, lag, None, &mut active_block)
+    }
+
+    /// Like `new`, and also recognizes root-lineage hashes whose full
+    /// Rule 3 record has aged out.
+    pub fn new_with_known_hashes(
+        anchors: &[Anchor],
+        record: &[RecordedBlock],
+        lag: Option<u64>,
+        known_hashes: Option<&'a HashSet<BankHash>>,
         mut active_block: impl FnMut(u64) -> Option<BlockHash>,
     ) -> Self {
         let ancestors = lag
@@ -443,12 +457,34 @@ impl BelowRoot {
         Self {
             anchors: anchors.to_vec(),
             ancestors,
+            known_hashes,
+            known_history: None,
         }
+    }
+
+    /// Like `new_with_known_hashes`, using the indexed persisted root history.
+    pub fn new_with_history(
+        anchors: &[Anchor],
+        record: &[RecordedBlock],
+        lag: Option<u64>,
+        history: &'a RootHistory,
+        mut active_block: impl FnMut(u64) -> Option<BlockHash>,
+    ) -> Self {
+        let mut below_root =
+            Self::new_with_known_hashes(anchors, record, lag, None, &mut active_block);
+        below_root.known_history = Some(history);
+        below_root
     }
 
     /// True when a saved anchor or a block of the block record has this bank hash.
     pub fn holds(&self, bank_hash: &BankHash) -> bool {
         self.ancestors.contains_key(bank_hash)
+            || self
+                .known_hashes
+                .is_some_and(|known| known.contains(bank_hash))
+            || self
+                .known_history
+                .is_some_and(|history| history.contains_hash(bank_hash))
             || self
                 .anchors
                 .iter()
@@ -463,7 +499,7 @@ impl BelowRoot {
 pub fn screen(
     checkpoints: &[Checkpoint],
     deposits: &HashMap<BankHash, Deposits>,
-    below_root: &BelowRoot,
+    below_root: &BelowRoot<'_>,
 ) -> Screened {
     let mut screened = Screened::default();
     for checkpoint in checkpoints {
@@ -522,6 +558,75 @@ pub fn pending_stops_fallback(pending: &[u64], tip_height: u64, params: Params) 
         .any(|height| tip_height.saturating_sub(*height) < params.fallback_blocks)
 }
 
+/// True when a recent, rule-3-screened checkpoint names a bank below `root`.
+/// Only the first checkpoint height for each bank counts.
+pub fn below_root_stops_fallback(
+    checkpoints: &[Checkpoint],
+    records: &[RecordedBlock],
+    anchors: &[Anchor],
+    root: Slot,
+    tip_height: u64,
+    params: Params,
+) -> bool {
+    let slots = below_root_slots(records, anchors, root);
+    let mut first_heights: HashMap<BankHash, u64> = HashMap::new();
+    for checkpoint in checkpoints {
+        if slots.contains_key(&checkpoint.bank_hash) {
+            let height = first_heights
+                .entry(checkpoint.bank_hash)
+                .or_insert(checkpoint.height);
+            *height = (*height).min(checkpoint.height);
+        }
+    }
+    first_heights
+        .values()
+        .max()
+        .is_some_and(|height| tip_height.saturating_sub(*height) < params.fallback_blocks)
+}
+
+/// Checkpoints on the current root's ancestry that have reached `root_depth`.
+/// `checkpoints` must already have passed rule 3.
+pub fn below_root_anchors(
+    checkpoints: &[Checkpoint],
+    records: &[RecordedBlock],
+    anchors: &[Anchor],
+    root: Slot,
+    tip_height: u64,
+    params: Params,
+) -> Vec<Anchor> {
+    let slots = below_root_slots(records, anchors, root);
+    checkpoints
+        .iter()
+        .filter(|checkpoint| tip_height.saturating_sub(checkpoint.height) >= params.root_depth)
+        .filter_map(|checkpoint| {
+            Some(Anchor {
+                slot: *slots.get(&checkpoint.bank_hash)?,
+                bank_hash: checkpoint.bank_hash,
+                height: checkpoint.height,
+                block_hash: checkpoint.block_hash,
+            })
+        })
+        .collect()
+}
+
+fn below_root_slots(
+    records: &[RecordedBlock],
+    anchors: &[Anchor],
+    root: Slot,
+) -> HashMap<BankHash, Slot> {
+    records
+        .iter()
+        .filter(|block| block.slot < root)
+        .map(|block| (block.bank_hash, block.slot))
+        .chain(
+            anchors
+                .iter()
+                .filter(|anchor| anchor.slot < root)
+                .map(|anchor| (anchor.bank_hash, anchor.slot)),
+        )
+        .collect()
+}
+
 /// A request to restart from a snapshot at or below `anchor.slot`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Restart {
@@ -552,26 +657,20 @@ impl Pruned {
 
 /// The saved anchors and the anchors that the block record of the root
 /// gives: each active checkpoint for an ancestor of the root in that record.
-fn known_anchors(
-    saved: &Saved,
-    ancestors: &[RecordedBlock],
-    checkpoints: &[Checkpoint],
-) -> Vec<Anchor> {
-    let recorded: HashMap<BankHash, Slot> = ancestors
-        .iter()
-        .map(|block| (block.bank_hash, block.slot))
-        .collect();
+fn known_anchors(saved: &Saved, checkpoints: &[Checkpoint], history: &RootHistory) -> Vec<Anchor> {
     saved
         .anchors
         .iter()
         .copied()
         .chain(checkpoints.iter().filter_map(|checkpoint| {
-            recorded.get(&checkpoint.bank_hash).map(|slot| Anchor {
-                slot: *slot,
-                bank_hash: checkpoint.bank_hash,
-                height: checkpoint.height,
-                block_hash: checkpoint.block_hash,
-            })
+            history
+                .slot_for_hash(&checkpoint.bank_hash)
+                .map(|slot| Anchor {
+                    slot,
+                    bank_hash: checkpoint.bank_hash,
+                    height: checkpoint.height,
+                    block_hash: checkpoint.block_hash,
+                })
         }))
         .collect()
 }
@@ -596,6 +695,24 @@ pub fn final_from_anchors(
         .filter(|anchor| {
             anchor.slot <= root.0
                 && (on_chain.contains(&(anchor.slot, anchor.bank_hash))
+                    || rooted(anchor.slot, &anchor.bank_hash))
+        })
+        .map(|anchor| anchor.slot)
+        .max()
+}
+
+/// Like `final_from_anchors`, using the indexed root-lineage hash archive.
+pub fn final_from_history(
+    anchors: &[Anchor],
+    root: (Slot, BankHash),
+    history: &RootHistory,
+    rooted: impl Fn(Slot, &BankHash) -> bool,
+) -> Option<Slot> {
+    anchors
+        .iter()
+        .filter(|anchor| {
+            anchor.slot <= root.0
+                && (history.contains_slot_hash(anchor.slot, &anchor.bank_hash)
                     || rooted(anchor.slot, &anchor.bank_hash))
         })
         .map(|anchor| anchor.slot)
@@ -637,7 +754,34 @@ pub fn restart(
     credited_tip: u64,
     params: Params,
 ) -> Option<Restart> {
-    let anchors = known_anchors(saved, ancestors, checkpoints);
+    let blocks: Vec<_> = saved.history.iter().chain(ancestors).copied().collect();
+    let mut history = RootHistory::default();
+    history.merge_root(&blocks, Slot::MAX).ok()?;
+    restart_with_history(
+        root,
+        banks,
+        checkpoints,
+        tip_height,
+        saved,
+        &history,
+        credited_tip,
+        params,
+    )
+}
+
+/// Finds a restart using the indexed root-lineage history.
+#[allow(clippy::too_many_arguments)]
+pub fn restart_with_history(
+    root: Slot,
+    banks: &[ForkBank],
+    checkpoints: &[Checkpoint],
+    tip_height: u64,
+    saved: &Saved,
+    history: &RootHistory,
+    credited_tip: u64,
+    params: Params,
+) -> Option<Restart> {
+    let anchors = known_anchors(saved, checkpoints, history);
     let saved_base = saved.base.map(|base| Anchor {
         slot: base.slot,
         bank_hash: [0u8; 32],
@@ -660,9 +804,9 @@ pub fn restart(
         .iter()
         .map(|bank| bank.hash)
         .chain(anchors.iter().map(|anchor| anchor.bank_hash))
-        .chain(ancestors.iter().map(|block| block.bank_hash))
         .chain(lost.iter().copied())
         .collect();
+    let is_known = |hash: &BankHash| known.contains(hash) || history.contains_hash(hash);
     let waited: HashSet<BankHash> = saved
         .hold
         .iter()
@@ -672,7 +816,7 @@ pub fn restart(
         .iter()
         .filter(|checkpoint| {
             checkpoint.height > floor.max(saved.handled_height)
-                && !known.contains(&checkpoint.bank_hash)
+                && !is_known(&checkpoint.bank_hash)
                 && !waited.contains(&checkpoint.bank_hash)
                 && checkpoint.height <= credited_tip
                 && tip_height.saturating_sub(checkpoint.height) >= params.root_depth
@@ -684,7 +828,7 @@ pub fn restart(
             .iter()
             .filter(|checkpoint| {
                 checkpoint.height > height
-                    && known.contains(&checkpoint.bank_hash)
+                    && is_known(&checkpoint.bank_hash)
                     && !lost.contains(&checkpoint.bank_hash)
             })
             .count()
@@ -810,6 +954,8 @@ pub struct Base {
 pub struct Saved {
     pub anchors: Vec<Anchor>,
     pub pruned: Vec<Pruned>,
+    /// The recorded blocks on the root lineage that have left `BmmB1ocks`.
+    pub history: Vec<RecordedBlock>,
     /// The root of the first start of the node: the genesis or the snapshot
     /// that it joined from.
     pub base: Option<Base>,
@@ -914,6 +1060,61 @@ impl Saved {
         self.anchors.retain(|anchor| anchor.slot <= slot);
     }
 
+    /// Drops recorded blocks above `slot`, which a rollback abandons.
+    pub fn drop_history_above(&mut self, slot: Slot) -> bool {
+        let old_len = self.history.len();
+        self.history.retain(|block| block.slot <= slot);
+        self.history.len() != old_len
+    }
+
+    /// Merges a root's block record into the saved root lineage.
+    pub fn merge_history(&mut self, blocks: &[RecordedBlock], root: Slot) -> bool {
+        let old = std::mem::take(&mut self.history);
+        let mut incoming: Vec<_> = blocks
+            .iter()
+            .filter(|block| block.slot <= root)
+            .copied()
+            .collect();
+        incoming.sort_unstable_by_key(|block| block.slot);
+        incoming.dedup_by_key(|block| block.slot);
+
+        let mut changed = old.iter().any(|block| block.slot > root);
+        let mut saved = old
+            .into_iter()
+            .filter(|block| block.slot <= root)
+            .peekable();
+        let mut incoming = incoming.into_iter().peekable();
+        while saved.peek().is_some() || incoming.peek().is_some() {
+            match (saved.peek(), incoming.peek()) {
+                (Some(old), Some(new)) if old.slot == new.slot => {
+                    let old = saved.next().unwrap();
+                    let new = incoming.next().unwrap();
+                    changed |= old != new;
+                    self.history.push(new);
+                }
+                (Some(old), Some(new)) if old.slot < new.slot => {
+                    self.history.push(saved.next().unwrap());
+                }
+                (_, Some(_)) => {
+                    self.history.push(incoming.next().unwrap());
+                    changed = true;
+                }
+                (Some(_), None) => self.history.push(saved.next().unwrap()),
+                (None, None) => unreachable!(),
+            }
+        }
+        changed
+    }
+
+    /// Drops history that cannot pass rule 3 for any checkpoint in the view.
+    pub fn retain_history(&mut self, tip_height: u64, lag: u64) -> bool {
+        let floor = tip_height.saturating_sub(ANCHOR_WINDOW);
+        let old_len = self.history.len();
+        self.history
+            .retain(|block| block.credited_height.saturating_add(lag) >= floor);
+        self.history.len() != old_len
+    }
+
     /// Writes the state file in `ledger` in one rename.
     pub fn store(&self, ledger: &Path) -> io::Result<()> {
         let path = ledger.join(STATE_FILE);
@@ -934,6 +1135,16 @@ impl Saved {
                 to_hex(&anchor.bank_hash),
                 anchor.height,
                 to_hex(&anchor.block_hash)
+            ));
+        }
+        for block in &self.history {
+            text.push_str(&format!(
+                "history {} {} {} {} {}\n",
+                block.slot,
+                to_hex(&block.bank_hash),
+                block.credited_height,
+                to_hex(&block.credited_block),
+                to_hex(&block.part_block)
             ));
         }
         for pruned in &self.pruned {
@@ -979,6 +1190,20 @@ impl Saved {
                     block_hash: from_hex(block_hash)?,
                 }),
                 [
+                    "history",
+                    slot,
+                    bank_hash,
+                    credited_height,
+                    credited_block,
+                    part_block,
+                ] => saved.history.push(RecordedBlock {
+                    slot: slot.parse().ok()?,
+                    bank_hash: from_hex(bank_hash)?,
+                    credited_height: credited_height.parse().ok()?,
+                    credited_block: from_hex(credited_block)?,
+                    part_block: from_hex(part_block)?,
+                }),
+                [
                     "pruned",
                     height,
                     bank_hash,
@@ -1013,6 +1238,14 @@ impl Saved {
                 ["pause", height] => saved.hold_pause_until = height.parse().ok()?,
                 _ => return None,
             }
+        }
+        saved.history.sort_unstable_by_key(|block| block.slot);
+        if saved
+            .history
+            .windows(2)
+            .any(|pair| pair[0].slot == pair[1].slot)
+        {
+            return None;
         }
         Some(saved)
     }
@@ -1142,6 +1375,16 @@ mod tests {
             bank_hash: hash(slot),
             height,
             block_hash: block(height),
+        }
+    }
+
+    fn recorded(slot: Slot, bank: Slot, credited_height: u64) -> RecordedBlock {
+        RecordedBlock {
+            slot,
+            bank_hash: hash(bank),
+            credited_height,
+            credited_block: block(credited_height),
+            part_block: [0; 32],
         }
     }
 
@@ -1362,6 +1605,54 @@ mod tests {
         let screened = screen(&[checkpoint(100, 5)], &HashMap::new(), &below);
         assert_eq!(screened.counted, vec![checkpoint(100, 5)]);
         assert!(screened.absent.is_empty());
+    }
+
+    #[test]
+    fn a_persisted_history_block_is_still_screened_by_rule_3() {
+        let history = [entry(100)];
+        let below_root = BelowRoot::new(&[], &history, Some(3), |height| Some(block(height)));
+        let screened = screen(
+            &[checkpoint(102, 12), checkpoint(104, 12)],
+            &HashMap::new(),
+            &below_root,
+        );
+        assert_eq!(screened.counted, vec![checkpoint(102, 12)]);
+        assert_eq!(
+            screened.rejected,
+            vec![(checkpoint(104, 12), Rejection::TooFewCredits(100))]
+        );
+    }
+
+    #[test]
+    fn a_pruned_root_history_hash_is_rejected_instead_of_treated_as_absent() {
+        let known_hashes = HashSet::from([hash(12)]);
+        let below_root =
+            BelowRoot::new_with_known_hashes(&[], &[], None, Some(&known_hashes), |_| None);
+        let screened = screen(&[checkpoint(105, 12)], &HashMap::new(), &below_root);
+        assert!(screened.counted.is_empty());
+        assert!(screened.absent.is_empty());
+        assert_eq!(
+            screened.rejected,
+            vec![(checkpoint(105, 12), Rejection::OutOfRecord)]
+        );
+    }
+
+    #[test]
+    fn an_indexed_hash_without_a_rule_3_record_is_not_absent() {
+        let record = entry(100);
+        let mut history = RootHistory::default();
+        history.prune_before_credit(101).unwrap();
+        history.merge_root(&[record], record.slot).unwrap();
+        assert!(history.records_for(&[record.bank_hash]).is_empty());
+
+        let below_root = BelowRoot::new_with_history(&[], &[], None, &history, |_| None);
+        let screened = screen(&[checkpoint(105, 12)], &HashMap::new(), &below_root);
+        assert!(screened.counted.is_empty());
+        assert!(screened.absent.is_empty());
+        assert_eq!(
+            screened.rejected,
+            vec![(checkpoint(105, 12), Rejection::OutOfRecord)]
+        );
     }
 
     fn screen_root(
@@ -1818,9 +2109,70 @@ mod tests {
     }
 
     #[test]
-    fn a_checkpoint_below_the_root_never_stops_the_fallback() {
-        let checkpoints = [checkpoint(100, 5)];
-        assert!(choose(10, &split(), &checkpoints, 100, PARAMS).fallback);
+    fn a_recent_screened_checkpoint_below_the_root_stops_the_fallback() {
+        let record = [entry(200)];
+        let below_root = BelowRoot::new(&[], &record, Some(3), |height| Some(block(height)));
+        let screened = screen(&[checkpoint(105, 12)], &HashMap::new(), &below_root);
+        assert_eq!(screened.counted, vec![checkpoint(105, 12)]);
+        assert!(below_root_stops_fallback(
+            &screened.counted,
+            &record,
+            &[],
+            20,
+            110,
+            PARAMS
+        ));
+        let mut choice = choose(20, &tree(&[(20, 0)]), &screened.counted, 110, PARAMS);
+        choice.fallback &=
+            !below_root_stops_fallback(&screened.counted, &record, &[], 20, 110, PARAMS);
+        assert!(!choice.fallback);
+        assert_eq!(choice.head, None);
+        assert_eq!(choice.new_root, None);
+    }
+
+    #[test]
+    fn an_old_or_repeated_below_root_checkpoint_does_not_stop_the_fallback() {
+        let record = [entry(200)];
+        let below_root = BelowRoot::new(&[], &record, Some(3), |height| Some(block(height)));
+        let screened = screen(
+            &[checkpoint(100, 12), checkpoint(109, 12)],
+            &HashMap::new(),
+            &below_root,
+        );
+        assert_eq!(screened.counted.len(), 2);
+        assert!(!below_root_stops_fallback(
+            &screened.counted,
+            &record,
+            &[],
+            20,
+            110,
+            PARAMS
+        ));
+    }
+
+    #[test]
+    fn only_deep_rule3_screened_below_root_checkpoints_become_anchors() {
+        let record = [entry(200)];
+        let checkpoints = [checkpoint(100, 12), checkpoint(109, 12)];
+        let anchors = below_root_anchors(&checkpoints, &record, &[], 20, 110, PARAMS);
+        assert_eq!(anchors, vec![anchor(100, 12)]);
+        assert!(
+            below_root_anchors(
+                &[checkpoint(109, 12)],
+                &record,
+                &[],
+                20,
+                110,
+                Params {
+                    root_depth: 2,
+                    fallback_blocks: 20,
+                }
+            )
+            .is_empty()
+        );
+        assert!(
+            below_root_anchors(&[checkpoint(109, 21)], &record, &[], 20, 110, PARAMS).is_empty()
+        );
     }
 
     #[test]
@@ -2224,6 +2576,93 @@ mod tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn a_rotated_block_record_does_not_turn_root_ancestors_into_theirs() {
+        let turn = crate::BLOCK_RECORD_STRIDE * crate::BLOCK_RECORD_ENTRIES as u64;
+        let first = recorded(5, 1, 200);
+        let second = recorded(37, 2, 200);
+        let mut record = vec![0; crate::BLOCK_RECORD_LEN];
+        crate::record_block(&mut record, &first);
+        crate::record_block(&mut record, &second);
+
+        let mut saved = Saved::default();
+        assert!(saved.merge_history(&[first, second], 1000));
+
+        let rotated_first = recorded(turn + 5, 3, 200);
+        let rotated_second = recorded(turn + 37, 4, 200);
+        crate::record_block(&mut record, &rotated_first);
+        crate::record_block(&mut record, &rotated_second);
+        let current: Vec<_> = crate::recorded_blocks(&record).collect();
+        assert!(
+            !current
+                .iter()
+                .any(|block| block.bank_hash == first.bank_hash)
+        );
+        assert!(
+            !current
+                .iter()
+                .any(|block| block.bank_hash == second.bank_hash)
+        );
+        assert!(saved.merge_history(&current, turn + 100));
+
+        let checkpoints = [unknown(100), checkpoint(101, 1), checkpoint(102, 2)];
+        let root = turn + 100;
+        let banks = tree(&[(root, 0)]);
+        saved.base = Some(base(0, 90));
+        assert_eq!(
+            restart(
+                root,
+                &banks,
+                &checkpoints,
+                110,
+                &saved,
+                &current,
+                u64::MAX,
+                PARAMS
+            ),
+            None
+        );
+
+        saved.history.clear();
+        assert!(
+            restart(
+                root,
+                &banks,
+                &checkpoints,
+                110,
+                &saved,
+                &current,
+                u64::MAX,
+                PARAMS
+            )
+            .is_some()
+        );
+    }
+
+    #[test]
+    fn saved_history_prunes_only_when_no_checkpoint_in_the_view_can_pass_rule_3() {
+        let mut saved = Saved {
+            history: vec![recorded(5, 1, 960), recorded(37, 2, 959)],
+            ..Saved::default()
+        };
+        assert!(saved.retain_history(5000, 8));
+        assert_eq!(saved.history, vec![recorded(5, 1, 960)]);
+    }
+
+    #[test]
+    fn saved_history_replaces_a_fork_at_the_same_slot_only() {
+        let first = recorded(32, 7, 95);
+        let another_slot = recorded(64, 7, 96);
+        let replacement = recorded(32, 9, 97);
+        let mut saved = Saved::default();
+        assert!(saved.merge_history(&[first, another_slot], 100));
+        assert!(saved.merge_history(&[replacement], 100));
+        assert_eq!(saved.history, vec![replacement, another_slot]);
+        assert!(saved.drop_history_above(32));
+        assert_eq!(saved.history, vec![replacement]);
+        assert!(!saved.drop_history_above(32));
     }
 
     #[test]
@@ -2664,6 +3103,7 @@ mod tests {
         let saved = Saved {
             anchors: vec![anchor(100, 5), anchor(101, 12)],
             pruned: vec![beaten_by(checkpoint(102, 15), 103)],
+            history: vec![recorded(32, 7, 95), recorded(64, 8, 96)],
             base: Some(base(3, 90)),
             handled_height: 102,
             restart_to: Some(5),
@@ -2688,10 +3128,40 @@ mod tests {
     }
 
     #[test]
+    fn an_old_state_file_loads_with_empty_history() {
+        let saved = Saved::parse(
+            "anchor 5 0000000000000000000000000000000000000000000000000000000000000005 90 000000000000000000000000000000000000000000000000000000000000005a\nbase 3 80\nhandled 70\n",
+        )
+        .unwrap();
+        let mut bank_hash = [0; 32];
+        bank_hash[31] = 5;
+        let mut block_hash = [0; 32];
+        block_hash[31] = 90;
+        assert_eq!(
+            saved.anchors,
+            vec![Anchor {
+                slot: 5,
+                bank_hash,
+                height: 90,
+                block_hash,
+            }]
+        );
+        assert_eq!(saved.base, Some(base(3, 80)));
+        assert_eq!(saved.handled_height, 70);
+        assert!(saved.history.is_empty());
+    }
+
+    #[test]
     fn a_bad_state_file_is_an_error() {
         let dir = std::env::temp_dir().join(format!("bmm-bad-state-{}", std::process::id()));
         fs::create_dir_all(&dir).unwrap();
         fs::write(dir.join(STATE_FILE), "anchor 1 2\n").unwrap();
+        assert!(Saved::load(&dir).is_err());
+        fs::write(
+            dir.join(STATE_FILE),
+            "history 32 00 90 000000000000000000000000000000000000000000000000000000000000005a 0000000000000000000000000000000000000000000000000000000000000000\n",
+        )
+        .unwrap();
         assert!(Saved::load(&dir).is_err());
         fs::remove_dir_all(&dir).unwrap();
     }

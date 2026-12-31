@@ -14,6 +14,7 @@ pub mod answers;
 #[cfg(feature = "poller")]
 mod enforcer;
 pub mod fork_choice;
+pub mod history;
 pub mod pairs;
 #[cfg(feature = "poller")]
 mod poller;

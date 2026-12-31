@@ -6,11 +6,12 @@
 use {
     crate::consensus::{Tower, heaviest_subtree_fork_choice::HeaviestSubtreeForkChoice},
     sol_drivechain_bmm::{
-        BMM_BLOCKS_ID, BlockHash, Credits, RecordedBlock, checkpoints,
+        BLOCK_RECORD_LEN, BMM_BLOCKS_ID, BlockHash, Credits, RecordedBlock, checkpoints,
         fork_choice::{
             self, BankHash, Base, BelowRoot, Checkpoint, Choice, Deposits, ForkBank, Rejection,
             Restart, Saved,
         },
+        history::RootHistory,
         pairs::{PAIR_WINDOW, pairs},
         recorded_blocks, view,
     },
@@ -33,8 +34,11 @@ pub(crate) struct BmmForkChoice {
     ledger: PathBuf,
     archives: Option<PathBuf>,
     saved: Saved,
+    history: RootHistory,
     key: Option<(u64, u64, Slot, usize, Slot)>,
     banks: Vec<ForkBank>,
+    next_root_history: Vec<RecordedBlock>,
+    root_history_slot: Option<Slot>,
     checkpoints: Vec<Checkpoint>,
     /// Checkpoints whose bank this node does not hold. They count only for a
     /// restart, and the replay after it decides.
@@ -44,6 +48,7 @@ pub(crate) struct BmmForkChoice {
     choice: Choice,
     missing_archive_height: u64,
     credits: HashMap<(Slot, BankHash), Option<Credits>>,
+    root_lag: Option<u64>,
     rejected: HashSet<(u64, BankHash)>,
     ancestors: Vec<RecordedBlock>,
     credited_tip: u64,
@@ -64,6 +69,8 @@ impl BmmForkChoice {
         // The validator read this file at start, so an error here is new.
         let mut saved = Saved::load(ledger)
             .unwrap_or_else(|error| panic!("cannot read the BMM fork choice state: {error}"));
+        let legacy_history = std::mem::take(&mut saved.history);
+        let mut saved_changed = !legacy_history.is_empty();
         if saved.base.is_none() {
             let credited_height = start_root
                 .get_account(&sol_drivechain_bmm::config())
@@ -73,18 +80,32 @@ impl BmmForkChoice {
                 slot: start_root.slot(),
                 credited_height,
             });
-            saved
-                .store(ledger)
-                .unwrap_or_else(|error| panic!("cannot write the BMM fork choice state: {error}"));
+            saved_changed = true;
         }
+        let mut history = RootHistory::load(ledger)
+            .unwrap_or_else(|error| panic!("cannot read the BMM root history: {error}"));
+        history
+            .truncate_above(start_root.slot())
+            .unwrap_or_else(|error| panic!("cannot truncate the BMM root history: {error}"));
+        history
+            .merge_root(&legacy_history, start_root.slot())
+            .unwrap_or_else(|error| panic!("cannot migrate the BMM root history: {error}"));
         let record: Vec<RecordedBlock> = start_root
             .get_account(&BMM_BLOCKS_ID)
             .map(|account| recorded_blocks(account.data()).collect())
             .unwrap_or_default();
-        let final_root = fork_choice::final_from_anchors(
+        history
+            .merge_root(&record, start_root.slot())
+            .unwrap_or_else(|error| panic!("cannot merge the BMM root history: {error}"));
+        if saved_changed {
+            saved
+                .store(ledger)
+                .unwrap_or_else(|error| panic!("cannot write the BMM fork choice state: {error}"));
+        }
+        let final_root = fork_choice::final_from_history(
             &saved.anchors,
             (start_root.slot(), start_root.hash().to_bytes()),
-            &record,
+            &history,
             |slot, bank_hash| {
                 blockstore.is_root(slot)
                     && blockstore
@@ -103,8 +124,11 @@ impl BmmForkChoice {
             ledger: ledger.to_path_buf(),
             archives,
             saved,
+            history,
             key: None,
             banks: Vec::new(),
+            next_root_history: Vec::new(),
+            root_history_slot: None,
             checkpoints: Vec::new(),
             absent: Vec::new(),
             unmatched: Vec::new(),
@@ -112,6 +136,7 @@ impl BmmForkChoice {
             choice: Choice::default(),
             missing_archive_height: 0,
             credits: HashMap::new(),
+            root_lag: None,
             rejected: HashSet::new(),
             ancestors: Vec::new(),
             credited_tip: 0,
@@ -139,6 +164,17 @@ impl BmmForkChoice {
         if self.key == Some(key) {
             return Ok(());
         }
+        let root_changed = self.root_history_slot != Some(root);
+        if root_changed {
+            self.ancestors = frozen_banks
+                .iter()
+                .find(|bank| bank.slot() == root)
+                .and_then(|bank| bank.get_account(&BMM_BLOCKS_ID))
+                .map(|account| recorded_blocks(account.data()).collect())
+                .unwrap_or_default();
+            self.history.merge_root(&self.ancestors, root)?;
+            self.root_history_slot = Some(root);
+        }
         let Some((tip_height, checkpoints, unmatched)) = checkpoints() else {
             return Ok(());
         };
@@ -150,14 +186,6 @@ impl BmmForkChoice {
             info!("BMM: the commitment at eCash height {height} has no published pair");
         }
         self.unmatched = unmatched;
-        if self.key.is_none_or(|old| old.2 != root) {
-            self.ancestors = frozen_banks
-                .iter()
-                .find(|bank| bank.slot() == root)
-                .and_then(|bank| bank.get_account(&BMM_BLOCKS_ID))
-                .map(|account| recorded_blocks(account.data()).collect())
-                .unwrap_or_default();
-        }
         self.key = Some(key);
         self.banks = frozen_banks
             .iter()
@@ -183,9 +211,25 @@ impl BmmForkChoice {
             .find(|bank| bank.slot() == root)
             .and_then(|bank| self.credits.get(&(root, bank.hash().to_bytes())))
             .and_then(|credits| credits.map(|credits| credits.lag));
-        let below_root = BelowRoot::new(&self.saved.anchors, &self.ancestors, root_lag, |height| {
-            view().block_at(height).map(|block| block.hash)
-        });
+        self.root_lag = root_lag;
+        if let Some(lag) = root_lag {
+            let credit_floor = tip_height
+                .saturating_sub(fork_choice::ANCHOR_WINDOW)
+                .saturating_sub(lag);
+            self.history.prune_before_credit(credit_floor)?;
+        }
+        let checkpoint_hashes: Vec<_> = checkpoints
+            .iter()
+            .map(|checkpoint| checkpoint.bank_hash)
+            .collect();
+        let root_history = self.history.records_for(&checkpoint_hashes);
+        let below_root = BelowRoot::new_with_history(
+            &self.saved.anchors,
+            &root_history,
+            root_lag,
+            &self.history,
+            |height| view().block_at(height).map(|block| block.hash),
+        );
         let screened = fork_choice::screen(&checkpoints, &deposits, &below_root);
         for (checkpoint, rejection) in &screened.rejected {
             if self
@@ -224,22 +268,79 @@ impl BmmForkChoice {
             tip_height,
             fork_choice::params(),
         );
-        choice.fallback &= !fork_choice::pending_stops_fallback(
-            &screened.pending,
+        let params = fork_choice::params();
+        let below_root_anchors = fork_choice::below_root_anchors(
+            &self.checkpoints,
+            &root_history,
+            &self.saved.anchors,
+            root,
             tip_height,
-            fork_choice::params(),
+            params,
         );
+        let mut saved_changed = false;
+        for anchor in &below_root_anchors {
+            if !self.saved.anchors.contains(anchor) {
+                self.saved.anchors.push(*anchor);
+                saved_changed = true;
+            }
+        }
+        if !below_root_anchors.is_empty() {
+            fork_choice::retain_anchors(&mut self.saved.anchors, tip_height);
+            if let Some(final_root) = below_root_anchors.iter().map(|anchor| anchor.slot).max() {
+                fork_choice::set_final_root(fork_choice::final_root().max(final_root));
+            }
+        }
+        choice.fallback &= !fork_choice::below_root_stops_fallback(
+            &self.checkpoints,
+            &root_history,
+            &self.saved.anchors,
+            root,
+            tip_height,
+            params,
+        );
+        choice.fallback &=
+            !fork_choice::pending_stops_fallback(&screened.pending, tip_height, params);
         let banks = &self.banks;
         let holds = |bank_hash: &BankHash| {
             banks.iter().any(|bank| bank.hash == *bank_hash) || below_root.holds(bank_hash)
         };
-        let stored = apply_hold(
+        let hold_changed = apply_hold(
             &mut choice,
             &mut self.saved,
             &self.ledger,
             holds,
             tip_height,
-        );
+        )?;
+        if saved_changed && !hold_changed {
+            self.saved.store(&self.ledger)?;
+        }
+        self.next_root_history = match choice.new_root.filter(|new_root| *new_root > root) {
+            Some(new_root) => {
+                let bank = frozen_banks
+                    .iter()
+                    .find(|bank| bank.slot() == new_root)
+                    .ok_or_else(|| {
+                        io::Error::new(
+                            io::ErrorKind::NotFound,
+                            format!("BMM root bank {new_root} is not frozen"),
+                        )
+                    })?;
+                let account = bank.get_account(&BMM_BLOCKS_ID).ok_or_else(|| {
+                    io::Error::new(
+                        io::ErrorKind::NotFound,
+                        format!("BMM root bank {new_root} has no block record"),
+                    )
+                })?;
+                if account.data().len() != BLOCK_RECORD_LEN {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        format!("BMM root bank {new_root} has a block record of the wrong size"),
+                    ));
+                }
+                recorded_blocks(account.data()).collect()
+            }
+            None => Vec::new(),
+        };
         if choice.head != self.choice.head
             || choice.fallback != self.choice.fallback
             || choice.tied != self.choice.tied
@@ -251,7 +352,7 @@ impl BmmForkChoice {
             );
         }
         self.choice = choice;
-        stored
+        Ok(())
     }
 
     /// The deposit credits of each frozen bank, checked against the active
@@ -306,6 +407,7 @@ impl BmmForkChoice {
             return Ok(None);
         };
         let mut saved = self.saved.clone();
+        self.history.merge_root(&self.next_root_history, new_root)?;
         saved
             .anchors
             .extend(self.choice.new_anchors.iter().copied());
@@ -317,6 +419,7 @@ impl BmmForkChoice {
         fork_choice::set_final_root(new_root);
         self.saved = saved;
         self.choice.new_root = None;
+        self.next_root_history.clear();
         Ok(Some(new_root))
     }
 
@@ -335,13 +438,13 @@ impl BmmForkChoice {
             }))
             .copied()
             .collect();
-        let restart = fork_choice::restart(
+        let restart = fork_choice::restart_with_history(
             root,
             &self.banks,
             &candidates,
             self.tip_height,
             &self.saved,
-            &self.ancestors,
+            &self.history,
             self.credited_tip,
             fork_choice::params(),
         );
@@ -441,16 +544,17 @@ fn apply_hold(
     ledger: &Path,
     holds: impl Fn(&BankHash) -> bool,
     tip_height: u64,
-) -> io::Result<()> {
+) -> io::Result<bool> {
     if !fork_choice::apply_hold(choice, saved, holds, tip_height) {
-        return Ok(());
+        return Ok(false);
     }
     if saved.hold.is_some() {
         info!("BMM: the restart hold starts at eCash tip {tip_height}");
     } else {
         info!("BMM: the restart hold ends at eCash tip {tip_height}");
     }
-    saved.store(ledger)
+    saved.store(ledger)?;
+    Ok(true)
 }
 
 #[cfg(test)]
@@ -465,8 +569,11 @@ mod tests {
             ledger: PathBuf::from("/nonexistent/bmm-ledger"),
             archives: None,
             saved: Saved::default(),
+            history: RootHistory::default(),
             key: None,
             banks: Vec::new(),
+            next_root_history: Vec::new(),
+            root_history_slot: None,
             checkpoints: Vec::new(),
             absent: Vec::new(),
             unmatched: Vec::new(),
@@ -474,6 +581,7 @@ mod tests {
             choice,
             missing_archive_height: 0,
             credits: HashMap::new(),
+            root_lag: None,
             rejected: HashSet::new(),
             ancestors: Vec::new(),
             credited_tip: 0,

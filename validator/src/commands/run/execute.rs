@@ -1216,7 +1216,10 @@ fn prepare_bmm_restart(
     ledger_path: &Path,
     validator_config: &mut ValidatorConfig,
 ) -> Result<bool, String> {
-    use sol_drivechain_bmm::fork_choice::{SET_ASIDE_DIR, Saved, set_aside_archives_above};
+    use sol_drivechain_bmm::{
+        fork_choice::{SET_ASIDE_DIR, Saved, set_aside_archives_above},
+        history::RootHistory,
+    };
 
     let mut saved = Saved::load(ledger_path)
         .map_err(|error| format!("cannot read the BMM fork choice state: {error}"))?;
@@ -1247,6 +1250,12 @@ fn prepare_bmm_restart(
     validator_config.use_snapshot_archives_at_startup = UseSnapshotArchivesAtStartup::Always;
     saved.restart_to = None;
     saved.drop_anchors_above(slot);
+    saved.drop_history_above(slot);
+    RootHistory::load(ledger_path)
+        .and_then(|mut history| history.truncate_above(slot).map(|_| ()))
+        .map_err(|error| {
+            format!("cannot truncate the BMM root history above slot {slot}: {error}")
+        })?;
     saved
         .store(ledger_path)
         .map_err(|error| format!("cannot write the BMM fork choice state: {error}"))?;
