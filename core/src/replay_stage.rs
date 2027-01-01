@@ -1393,7 +1393,9 @@ impl ReplayStage {
                             wait_to_vote_slot,
                             migration_status.as_ref(),
                             &mut tbft_structs,
-                            bmm_choice.as_ref().is_none_or(BmmForkChoice::tower_roots),
+                            bmm_choice
+                                .as_ref()
+                                .map_or(Some(Slot::MAX), BmmForkChoice::tower_root_cap),
                         );
                     }
                     if let Some(bmm) = bmm_choice.as_mut()
@@ -3142,7 +3144,7 @@ impl ReplayStage {
         wait_to_vote_slot: Option<Slot>,
         migration_status: &MigrationStatus,
         tbft_structs: &mut TowerBFTStructures,
-        tower_roots: bool,
+        tower_root_cap: Option<Slot>,
     ) {
         assert!(!migration_status.is_alpenglow_enabled());
         if bank.is_empty() {
@@ -3155,8 +3157,20 @@ impl ReplayStage {
                 // We do not root during the migration - post genesis rooting is handled by votor
                 migration_status.should_report_commitment_or_root(*root)
             })
-            // sol-drivechain: BMM checkpoints move the root, except in a fallback.
-            .filter(|_| tower_roots);
+            // sol-drivechain: BMM checkpoints move the root. In a fallback the
+            // stake votes move it up to the cap.
+            .and_then(|root| {
+                let cap = tower_root_cap?;
+                if root <= cap {
+                    return Some(root);
+                }
+                let current = bank_forks.read().unwrap().root();
+                bank.ancestors
+                    .keys()
+                    .into_iter()
+                    .filter(|slot| *slot <= cap && *slot > current)
+                    .max()
+            });
 
         if let Some(new_root) = new_root {
             let highest_super_majority_root = Some(
